@@ -1,0 +1,452 @@
+# Экспорт пакета (.enc/.meta/.plan) и очистка только артефактов docker_migrate.
+
+dm_path_abs() {
+  local p="$1"
+  [[ -n "$p" ]] || return 1
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd -P) 2>/dev/null && return 0
+  fi
+  if [[ -e "$p" ]]; then
+    local dir base
+    dir="$(cd "$(dirname "$p")" && pwd -P)" || return 1
+    base="$(basename "$p")"
+    printf '%s/%s\n' "$dir" "$base"
+    return 0
+  fi
+  if [[ "$p" == /* ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '%s/%s\n' "$(pwd -P)" "$p"
+  fi
+}
+
+# Каталоги, которые создаёт/использует этот скрипт (выбор назначения и очистка).
+dm_owned_directories() {
+  local -a raw=()
+  local p meta root hint
+  raw+=("$(dm_state_dir)")
+  raw+=("${DOCKER_MIGRATE_LOG_DIR:-${HOME:-/tmp}/docker_migrate_logs}")
+  raw+=("${DOCKER_MIGRATE_LOCK_BASE:-${HOME:-$(pwd)}/.docker_migrate_locks}")
+  raw+=("${RESTORE_ROLLBACK_BASE:-${HOME:-/tmp}/.docker_migrate_rollback}")
+  [[ -z "${DOCKER_MIGRATE_BUNDLE_ROOT:-}" ]] || raw+=("$DOCKER_MIGRATE_BUNDLE_ROOT")
+  if [[ -n "${DOCKER_MIGRATE_WORKDIR:-}" ]]; then
+    raw+=("$DOCKER_MIGRATE_WORKDIR" "${DOCKER_MIGRATE_WORKDIR}/bundle")
+  fi
+  if [[ -d /root/docker_migrate_work ]]; then
+    raw+=(/root/docker_migrate_work /root/docker_migrate_work/bundle)
+  fi
+  if [[ -d "$(pwd)/bundle" ]]; then
+    raw+=("$(pwd)/bundle")
+  fi
+  meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
+  if [[ -n "$meta" && -e "$meta" ]]; then
+    raw+=("$(dirname "$meta")")
+  fi
+  root="$(serve_state_get root 2>/dev/null || true)"
+  [[ -z "$root" ]] || raw+=("$root")
+  hint="${HOME:-}/docker_migrate_work"
+  if [[ -d "$hint" ]]; then
+    raw+=("$hint" "${hint}/bundle")
+  fi
+
+  local -A seen=()
+  for p in "${raw[@]}"; do
+    [[ -n "$p" ]] || continue
+    p="$(dm_path_abs "$p" 2>/dev/null || printf '%s' "$p")"
+    [[ -n "$p" ]] || continue
+    [[ -z "${seen[$p]:-}" ]] || continue
+    seen[$p]=1
+    printf '%s\n' "$p"
+  done
+}
+
+dm_is_package_enc_name() {
+  [[ "$(basename "$1")" == docker_migrate_*.tar.gz.enc ]]
+}
+
+# Печатает абсолютные пути к .enc с существующим .meta.
+dm_discover_packages() {
+  local dir enc meta
+  local -A seen=()
+  while IFS= read -r dir || [[ -n "$dir" ]]; do
+    [[ -d "$dir" ]] || continue
+    for enc in "$dir"/docker_migrate_*.tar.gz.enc; do
+      [[ -f "$enc" ]] || continue
+      meta="$(dm_meta_path_for_archive "$enc" 2>/dev/null || true)"
+      [[ -n "$meta" && -f "$meta" ]] || continue
+      enc="$(dm_path_abs "$enc" 2>/dev/null || printf '%s' "$enc")"
+      [[ -z "${seen[$enc]:-}" ]] || continue
+      seen[$enc]=1
+      printf '%s\n' "$enc"
+    done
+  done < <(dm_owned_directories)
+}
+
+# Выбор из аргументов-пунктов; ввод — с /dev/tty, чтобы не конфликтовать с пайпами.
+dm_pick_from_list() {
+  local prompt="$1"
+  shift
+  local -a items=("$@")
+  local i pick tty
+  ((${#items[@]} > 0)) || return 1
+  for i in "${!items[@]}"; do
+    printf '  %d) %s\n' "$((i + 1))" "${items[$i]}"
+  done
+  if [[ ! -t 0 && ! -r /dev/tty ]]; then
+    printf '%s\n' "${items[0]}"
+    return 0
+  fi
+  tty="/dev/tty"
+  [[ -r "$tty" ]] || tty="/dev/stdin"
+  read -rp "$prompt" pick <"$tty" || true
+  [[ -n "${pick:-}" ]] || pick=1
+  [[ "$pick" =~ ^[0-9]+$ ]] || return 1
+  ((pick >= 1 && pick <= ${#items[@]})) || return 1
+  printf '%s\n' "${items[$((pick - 1))]}"
+}
+
+dm_export_package_to_dir() {
+  local archive="$1" dest_dir="$2" meta plan out stamp
+  local -a members=()
+  archive="$(dm_resolve_existing_path "$archive")" || return 1
+  dm_is_package_enc_name "$archive" || return 1
+  meta="$(dm_meta_path_for_archive "$archive")" || return 1
+  [[ -f "$meta" ]] || return 1
+  plan="$(dm_plan_path_for_archive "$archive" 2>/dev/null || true)"
+  [[ -n "$plan" && -f "$plan" ]] || plan=""
+  mkdir -p "$dest_dir" || return 1
+  dest_dir="$(dm_path_abs "$dest_dir")" || return 1
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  out="${dest_dir}/docker_migrate_export_${stamp}.tar.gz"
+  [[ ! -e "$out" ]] || out="${dest_dir}/docker_migrate_export_${stamp}_$$.tar.gz"
+
+  members+=("$(basename "$archive")")
+  members+=("$(basename "$meta")")
+  [[ -z "$plan" ]] || members+=("$(basename "$plan")")
+
+  if ! tar -C "$(dirname "$archive")" -czf "$out" "${members[@]}"; then
+    rm -f "$out"
+    return 1
+  fi
+  chmod 600 "$out" 2>/dev/null || true
+  printf '%s\n' "$out"
+}
+
+package_export_main() {
+  local input="${1:-}" dest="${2:-}" enc meta plan out dest_dir
+  local -a pkg_list=() dir_list=()
+  local line
+  show_banner
+  printf 'Упаковка файлов пакета (.enc + .meta + .plan) в один архив для переноса.\n'
+  printf 'Внимание: архив содержит ключи расшифровки — храните его как секрет.\n\n'
+
+  if [[ -z "$input" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -n "$line" ]] || continue
+      pkg_list+=("$line")
+    done < <(dm_discover_packages)
+    if ((${#pkg_list[@]} > 0)); then
+      printf 'Найденные пакеты:\n'
+      if ! input="$(dm_pick_from_list "Номер пакета [Enter=1]: " "${pkg_list[@]}")"; then
+        error_user "Пакет не выбран"
+        exit 1
+      fi
+    else
+      meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
+      if [[ -n "$meta" && -f "$meta" ]]; then
+        printf 'Последний пакет: %s\n' "$meta"
+        read -rp "Путь к .enc/.meta [Enter = последний]: " input </dev/tty || true
+        input="${input:-$meta}"
+      else
+        read -rp "Путь к .enc или .meta: " input </dev/tty || true
+      fi
+    fi
+  fi
+  [[ -n "$input" ]] || {
+    error_user "Путь к пакету не указан"
+    exit 1
+  }
+  if ! dm_load_package_meta "$input"; then
+    error_user "Не удалось загрузить пакет" "Нужны .enc и рядом одноимённый .meta"
+    exit 1
+  fi
+  enc="$DM_PKG_ARCHIVE"
+  meta="$DM_PKG_META"
+  plan="${DM_PKG_PLAN:-}"
+
+  printf '\nФайлы для упаковки:\n'
+  printf '  · %s\n' "$enc"
+  printf '  · %s\n' "$meta"
+  if [[ -n "$plan" && -f "$plan" ]]; then
+    printf '  · %s\n' "$plan"
+  else
+    printf '  · план: отсутствует (необязателен)\n'
+  fi
+
+  if [[ -z "$dest" ]]; then
+    printf '\nКаталоги, созданные этим скриптом (куда сохранить архив):\n'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -n "$line" ]] || continue
+      if [[ -d "$line" ]] || mkdir -p "$line" 2>/dev/null; then
+        [[ -w "$line" ]] || continue
+        dir_list+=("$line")
+      fi
+    done < <(dm_owned_directories)
+    if ((${#dir_list[@]} == 0)); then
+      error_user "Нет доступных каталогов скрипта для записи"
+      exit 1
+    fi
+    if ! dest="$(dm_pick_from_list "Номер каталога [Enter=1]: " "${dir_list[@]}")"; then
+      error_user "Каталог не выбран"
+      exit 1
+    fi
+  fi
+  dest_dir="$dest"
+  mkdir -p "$dest_dir" || {
+    error_user "Не удалось создать каталог: $dest_dir"
+    exit 1
+  }
+
+  if ! out="$(dm_export_package_to_dir "$enc" "$dest_dir")"; then
+    error_user "Не удалось создать архив пакета" "Проверьте место на диске и права на ${dest_dir}"
+    exit 1
+  fi
+  OK "Архив для переноса создан:"
+  printf '  %s\n' "$out"
+  printf 'Размер: %s\n' "$(human "$(progress_file_size "$out")")"
+  if [[ -n "$plan" && -f "$plan" ]]; then
+    printf 'Состав: .enc + .meta + .plan\n'
+  else
+    printf 'Состав: .enc + .meta\n'
+  fi
+  exit 0
+}
+
+dm_log_dir_path() {
+  dm_path_abs "${DOCKER_MIGRATE_LOG_DIR:-${HOME:-/tmp}/docker_migrate_logs}" 2>/dev/null ||
+    printf '%s\n' "${DOCKER_MIGRATE_LOG_DIR:-${HOME:-/tmp}/docker_migrate_logs}"
+}
+
+dm_is_utility_log_dir() {
+  local dir="$1" configured base
+  configured="$(dm_log_dir_path)"
+  base="$(basename "$dir")"
+  [[ "$dir" == "$configured" || "$base" == "docker_migrate_logs" ]]
+}
+
+# Все журналы и sidecar-файлы утилиты в каталоге логов (и одноимённые шаблоны в других наших dirs).
+dm_collect_log_targets_in_dir() {
+  local dir="$1" f
+  local -A seen=()
+  [[ -d "$dir" ]] || return 0
+  # Полная очистка выделенного каталога журналов — это исключительно файлы утилиты.
+  if dm_is_utility_log_dir "$dir"; then
+    for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+      [[ -e "$f" ]] || continue
+      [[ "$(basename "$f")" == "." || "$(basename "$f")" == ".." ]] && continue
+      f="$(dm_path_abs "$f" 2>/dev/null || printf '%s' "$f")"
+      [[ -z "${seen[$f]:-}" ]] || continue
+      seen[$f]=1
+      printf '%s\n' "$f"
+    done
+    return 0
+  fi
+  # В прочих каталогах — только узнаваемые имена логов утилиты.
+  for f in "$dir"/backup-*.log "$dir"/restore-*.log "$dir"/restore-manual-*.log \
+    "$dir"/diagnose-*.log "$dir"/http_server_*.log \
+    "$dir"/docker_migrate_diagnose-*.txt \
+    "$dir"/*.reason "$dir"/*.warnings "$dir"/*.timings; do
+    [[ -e "$f" ]] || continue
+    f="$(dm_path_abs "$f" 2>/dev/null || printf '%s' "$f")"
+    [[ -z "${seen[$f]:-}" ]] || continue
+    seen[$f]=1
+    printf '%s\n' "$f"
+  done
+}
+
+dm_collect_cleanup_targets() {
+  local dir f base log_dir
+  local -A seen=()
+  local -a scan_dirs=()
+  log_dir="$(dm_log_dir_path)"
+
+  while IFS= read -r dir || [[ -n "$dir" ]]; do
+    [[ -n "$dir" ]] || continue
+    scan_dirs+=("$dir")
+  done < <({
+    dm_owned_directories
+    printf '%s\n' "$log_dir"
+    # Диагностические отчёты часто пишутся в текущий каталог.
+    printf '%s\n' "$(pwd -P 2>/dev/null || pwd)"
+  } | awk 'NF && !seen[$0]++')
+
+  for dir in "${scan_dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for f in "$dir"/docker_migrate_*.tar.gz.enc \
+      "$dir"/docker_migrate_*.meta \
+      "$dir"/docker_migrate_*.plan \
+      "$dir"/docker_migrate_export_*.tar.gz \
+      "$dir"/http_server_*.log \
+      "$dir"/nc_http_response.http \
+      "$dir"/docker_migrate_diagnose-*.txt; do
+      [[ -e "$f" ]] || continue
+      f="$(dm_path_abs "$f" 2>/dev/null || printf '%s' "$f")"
+      [[ -z "${seen[$f]:-}" ]] || continue
+      seen[$f]=1
+      printf '%s\n' "$f"
+    done
+    if [[ -d "${dir}/_bb_http_serve" ]]; then
+      f="$(dm_path_abs "${dir}/_bb_http_serve" 2>/dev/null || printf '%s' "${dir}/_bb_http_serve")"
+      if [[ -z "${seen[$f]:-}" ]]; then
+        seen[$f]=1
+        printf '%s\n' "$f"
+      fi
+    fi
+    # Журналы утилиты: весь каталог логов + шаблоны в bundle/cwd.
+    while IFS= read -r f || [[ -n "$f" ]]; do
+      [[ -n "$f" ]] || continue
+      [[ -z "${seen[$f]:-}" ]] || continue
+      seen[$f]=1
+      printf '%s\n' "$f"
+    done < <(dm_collect_log_targets_in_dir "$dir")
+
+    base="$(basename "$dir")"
+    if [[ "$base" == ".docker_migrate" ]]; then
+      for f in "$dir"/last_package.path "$dir"/serve.state "$dir"/*.meta; do
+        [[ -e "$f" ]] || continue
+        f="$(dm_path_abs "$f" 2>/dev/null || printf '%s' "$f")"
+        [[ -z "${seen[$f]:-}" ]] || continue
+        seen[$f]=1
+        printf '%s\n' "$f"
+      done
+    fi
+    if [[ "$base" == ".docker_migrate_locks" || "$base" == ".docker_migrate_rollback" ]]; then
+      for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e "$f" ]] || continue
+        f="$(dm_path_abs "$f" 2>/dev/null || printf '%s' "$f")"
+        [[ -z "${seen[$f]:-}" ]] || continue
+        seen[$f]=1
+        printf '%s\n' "$f"
+      done
+    fi
+  done
+}
+
+dm_cleanup_orphan_snapshots() {
+  local images img
+  images="$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep '^docker-migrate-snapshot:' || true)"
+  [[ -n "$images" ]] || return 0
+  while IFS= read -r img || [[ -n "$img" ]]; do
+    [[ -n "$img" ]] || continue
+    docker image rm -f "$img" >/dev/null 2>&1 || true
+  done <<<"$images"
+}
+
+dm_stop_serve_quiet() {
+  local pid file
+  file="$(dm_serve_state_path)"
+  [[ -f "$file" ]] || return 0
+  pid="$(serve_state_get pid || true)"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && serve_pid_is_ours "$pid"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$(serve_state_get root 2>/dev/null)/_bb_http_serve" 2>/dev/null || true
+  rm -f "$file"
+}
+
+package_cleanup_main() {
+  local confirm t count=0 bytes=0 sz serve_was=0 failed=0 d
+  local -a targets=()
+  show_banner
+  printf 'Очистка данных docker_migrate: удаляются только артефакты этого скрипта\n'
+  printf '(.enc/.meta/.plan/export, журналы утилиты ~/docker_migrate_logs,\n'
+  printf ' диагностические отчёты, состояние раздачи, locks, откаты).\n'
+  printf 'Контейнеры, тома и ваши данные Docker не затрагиваются.\n\n'
+
+  if serve_is_running; then
+    serve_was=1
+    printf 'Обнаружен запущенный сервер раздачи (PID %s) — будет остановлен.\n\n' \
+      "$(serve_state_get pid 2>/dev/null || echo '?')"
+  fi
+
+  while IFS= read -r t || [[ -n "$t" ]]; do
+    [[ -n "$t" ]] || continue
+    targets+=("$t")
+  done < <(dm_collect_cleanup_targets)
+
+  if ((${#targets[@]} == 0)) && ((serve_was == 0)); then
+    if ! docker images --format '{{.Repository}}' 2>/dev/null | grep -qx 'docker-migrate-snapshot'; then
+      YEL "Нечего удалять — артефакты скрипта не найдены."
+      exit 0
+    fi
+  fi
+
+  if ((${#targets[@]} > 0)); then
+    printf 'Будут удалены:\n'
+    for t in "${targets[@]}"; do
+      count=$((count + 1))
+      if [[ -f "$t" ]]; then
+        sz="$(progress_file_size "$t")"
+        bytes=$((bytes + sz))
+        printf '  · %s (%s)\n' "$t" "$(human "$sz")"
+      else
+        printf '  · %s/\n' "$t"
+      fi
+    done
+    printf '\nВсего объектов: %d' "$count"
+    ((bytes > 0)) && printf ' · файлы ≈ %s' "$(human "$bytes")"
+    printf '\n'
+  fi
+  if docker images --format '{{.Repository}}' 2>/dev/null | grep -qx 'docker-migrate-snapshot'; then
+    printf '  · образы Docker docker-migrate-snapshot:* (временные снимки)\n'
+  fi
+
+  if [[ -t 0 || -r /dev/tty ]]; then
+    read -rp "Удалить перечисленное? [y/N]: " confirm </dev/tty || true
+    case "${confirm:-}" in
+      y | Y | yes | YES | да | Да) ;;
+      *)
+        YEL "Отменено."
+        exit 0
+        ;;
+    esac
+  else
+    error_user "Очистка требует интерактивного подтверждения"
+    exit 1
+  fi
+
+  ((serve_was == 0)) || dm_stop_serve_quiet
+
+  for t in "${targets[@]}"; do
+    if [[ -d "$t" ]]; then
+      rm -rf "$t" 2>/dev/null || failed=1
+    else
+      rm -f "$t" 2>/dev/null || failed=1
+    fi
+  done
+
+  dm_cleanup_orphan_snapshots
+
+  while IFS= read -r d || [[ -n "$d" ]]; do
+    [[ -d "$d" ]] || continue
+    case "$(basename "$d")" in
+      bundle | docker_migrate_work | docker_migrate_logs | .docker_migrate | .docker_migrate_locks | .docker_migrate_rollback)
+        rmdir "$d" 2>/dev/null || true
+        ;;
+    esac
+  done < <(dm_owned_directories)
+
+  if ((failed == 0)); then
+    OK "Очистка завершена: удалены только артефакты docker_migrate."
+  else
+    warn_user "Очистка завершена с ошибками — часть путей не удалилась (права/занятость)."
+    exit 1
+  fi
+  exit 0
+}

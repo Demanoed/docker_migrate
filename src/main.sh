@@ -10,6 +10,7 @@
 # 3. Упаковка: образы, тома, bind-монтирования, Compose (если доступен)
 # 4. Генерация manifest.json и restore.sh
 # 5. Шифрует пакет, сохраняет путь к архиву и .meta с ключами; HTTP-раздача — отдельный пункт меню
+# 6. Упаковка .enc+.meta+.plan в один архив; очистка только артефактов скрипта
 #
 # Исходники: файл собирается ./build.sh из src/; правьте модули в src/, затем пересоберите.
 #
@@ -28,6 +29,8 @@
 # --include=name1,name2 только указанные контейнеры
 # --serve / --serve-stop отдельно запустить/остановить раздачу
 # --restore-offline=PATH офлайн-восстановление из .enc/.meta
+# --export-package      упаковать .enc+.meta+.plan в один архив
+# --cleanup             удалить только артефакты docker_migrate
 
 if [[ -z "${BASH_VERSINFO[0]:-}" ]] || ((BASH_VERSINFO[0] < 4)); then
   echo "[ERR] Нужен bash >= 4.0, сейчас: ${BASH_VERSION:-unknown}" >&2
@@ -38,7 +41,7 @@ fi
 set -euo pipefail
 umask 077
 
-SCRIPT_VERSION="2.6.0"
+SCRIPT_VERSION="2.7.0"
 BUNDLE_ENCRYPTION_SCHEME="aes-256-ctr-hmac-sha256-v1"
 declare -a IDS=()
 declare -a RUNS=()
@@ -83,6 +86,8 @@ declare -a TEMP_IMAGES=()
 # @include backup/capture.sh
 
 # @include backup/serve_ctl.sh
+
+# @include backup/package_ops.sh
 
 # @include templates.sh
 

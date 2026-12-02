@@ -9,6 +9,8 @@ REQUESTED_MODE=""
 RESTORE_URL=""
 RESTORE_OFFLINE_PATH=""
 SERVE_INPUT=""
+EXPORT_INPUT=""
+EXPORT_DEST=""
 declare -a ORIGINAL_ARGS=("$@")
 for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
   case "${ORIGINAL_ARGS[$arg_i]}" in
@@ -26,6 +28,18 @@ for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
       ;;
     --serve-stop) REQUESTED_MODE=3 ;;
     --diagnose) REQUESTED_MODE=diagnose ;;
+    --export-package | --export)
+      REQUESTED_MODE=7
+      if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
+        EXPORT_INPUT="${ORIGINAL_ARGS[$((arg_i + 1))]}"
+      fi
+      if ((arg_i + 2 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ -n "${EXPORT_INPUT:-}" && "${ORIGINAL_ARGS[$((arg_i + 2))]}" != --* ]]; then
+        EXPORT_DEST="${ORIGINAL_ARGS[$((arg_i + 2))]}"
+      fi
+      ;;
+    --cleanup | --clean) REQUESTED_MODE=8 ;;
     --verbose | -v) DOCKER_MIGRATE_VERBOSE=1 ;;
     --check=*)
       REQUESTED_MODE=4
@@ -70,6 +84,8 @@ elif [[ -t 0 ]]; then
   echo "  4) Восстановление через сеть"
   echo "  5) Восстановление из архива (офлайн)"
   echo "  6) Диагностика"
+  echo "  7) Упаковать пакет (.enc + .meta + .plan)"
+  echo "  8) Очистить данные скрипта"
   read -rp "Номер пункта [Enter=1]: " MODE_PICK || true
   MODE_PICK="${MODE_PICK:-1}"
 else
@@ -96,6 +112,14 @@ case "$MODE_PICK" in
     ;;
   6 | diagnose)
     run_diagnose
+    exit 0
+    ;;
+  7)
+    package_export_main "$EXPORT_INPUT" "$EXPORT_DEST"
+    exit 0
+    ;;
+  8)
+    package_cleanup_main
     exit 0
     ;;
   *)

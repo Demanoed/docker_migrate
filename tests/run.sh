@@ -1540,6 +1540,48 @@ test_package_meta_round_trip() {
   [[ "$DM_PKG_FRAGMENT" == "$fragment" ]]
 }
 
+test_package_export_and_cleanup_logs() {
+  local tmp bundle logs state archive meta plan out fragment targets
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  bundle="${tmp}/bundle"
+  logs="${tmp}/docker_migrate_logs"
+  state="${tmp}/.docker_migrate"
+  mkdir -p "$bundle" "$logs" "$state"
+  archive="${bundle}/docker_migrate_20260101-120000_Ab12CdEfGh.tar.gz.enc"
+  meta="${bundle}/docker_migrate_20260101-120000_Ab12CdEfGh.meta"
+  plan="${bundle}/docker_migrate_20260101-120000_Ab12CdEfGh.plan"
+  printf 'cipher' >"$archive"
+  printf 'plan' >"$plan"
+  fragment='#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&enc=aes-256-ctr-hmac-sha256-v1&secret=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&iv=cccccccccccccccccccccccccccccccc&mac=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
+  DOCKER_MIGRATE_STATE_DIR="$state" dm_write_package_meta "$archive" "$plan" "$fragment" >/dev/null
+  [[ -f "$meta" ]]
+  printf 'keep-me' >"${bundle}/user_notes.txt"
+  printf 'log' >"${logs}/backup-20260101-120000-1.log"
+  printf 'warn' >"${logs}/backup-20260101-120000-1.warnings"
+  printf 'diag' >"${tmp}/docker_migrate_diagnose-20260101.txt"
+
+  out="$(DOCKER_MIGRATE_STATE_DIR="$state" dm_export_package_to_dir "$archive" "$bundle")"
+  [[ -f "$out" ]]
+  [[ "$(basename "$out")" == docker_migrate_export_*.tar.gz ]]
+  tar -tzf "$out" | grep -Fq "$(basename "$archive")"
+  tar -tzf "$out" | grep -Fq "$(basename "$meta")"
+  tar -tzf "$out" | grep -Fq "$(basename "$plan")"
+
+  targets="$(
+    DOCKER_MIGRATE_STATE_DIR="$state" \
+      DOCKER_MIGRATE_LOG_DIR="$logs" \
+      DOCKER_MIGRATE_BUNDLE_ROOT="$bundle" \
+      dm_collect_cleanup_targets
+  )"
+  grep -Fq "$archive" <<<"$targets"
+  grep -Fq "$meta" <<<"$targets"
+  grep -Fq "${logs}/backup-20260101-120000-1.log" <<<"$targets" || grep -Fq "backup-20260101-120000-1.log" <<<"$targets"
+  grep -Fq "backup-20260101-120000-1.warnings" <<<"$targets"
+  # Чужой файл в bundle не трогаем.
+  ! grep -Fq "user_notes.txt" <<<"$targets"
+}
+
 run_test "docker image save failure status is preserved" test_progress_propagates_failure
 run_test "plain activity progress preserves failure status" test_activity_progress_plain_failure_contract
 run_test "progress percentages are shown only for known totals" test_progress_render_reports_only_real_percentages
@@ -1599,6 +1641,7 @@ run_test "Compose config file labels split on commas" test_compose_config_files_
 run_test "stale Compose label paths can be overridden" test_compose_resolve_stale_label_paths
 run_test "health-check wait covers the first check of slow images" test_health_wait_covers_the_first_check
 run_test "package meta write/load keeps archive path and fragment" test_package_meta_round_trip
+run_test "package export and cleanup include utility logs only" test_package_export_and_cleanup_logs
 
 printf '\nTests: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 ((FAIL_COUNT == 0))
