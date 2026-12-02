@@ -2,7 +2,16 @@
 # Секреты (secret/iv/mac) пишутся только в файлы с правами 0600 внутри каталога 0700.
 
 dm_state_dir() {
-  local dir="${DOCKER_MIGRATE_STATE_DIR:-${HOME:-/tmp}/.docker_migrate}"
+  # Root с HOME=/home/user (su без «-», sudo) часто не может нормально писать в чужой home —
+  # держим состояние в /root/.docker_migrate, как и docker_migrate_work.
+  local dir="${DOCKER_MIGRATE_STATE_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "${HOME:-}" == /home/* ]]; then
+      dir="/root/.docker_migrate"
+    else
+      dir="${HOME:-/tmp}/.docker_migrate"
+    fi
+  fi
   mkdir -p "$dir" 2>/dev/null || true
   chmod 700 "$dir" 2>/dev/null || true
   printf '%s\n' "$dir"
@@ -10,6 +19,24 @@ dm_state_dir() {
 
 dm_last_package_pointer() {
   printf '%s/last_package.path\n' "$(dm_state_dir)"
+}
+
+# Все возможные каталоги состояния (для поиска last_package после смены HOME/пользователя).
+dm_state_dir_candidates() {
+  local -A seen=()
+  local d resolved
+  for d in \
+    "${DOCKER_MIGRATE_STATE_DIR:-}" \
+    "$(dm_state_dir)" \
+    "${HOME:-}/.docker_migrate" \
+    /root/.docker_migrate \
+    /home/*/.docker_migrate; do
+    [[ -n "$d" && -d "$d" ]] || continue
+    resolved="$(cd "$d" 2>/dev/null && pwd -P)" || resolved="$d"
+    [[ -z "${seen[$resolved]:-}" ]] || continue
+    seen[$resolved]=1
+    printf '%s\n' "$resolved"
+  done
 }
 
 dm_serve_state_path() {

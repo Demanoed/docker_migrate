@@ -1541,7 +1541,7 @@ test_package_meta_round_trip() {
 }
 
 test_package_export_and_cleanup_logs() {
-  local tmp bundle logs state archive meta plan out fragment targets pass_file listing
+  local tmp bundle logs state archive meta plan out fragment targets pass_file listing discovered
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   bundle="${tmp}/bundle"
@@ -1584,6 +1584,14 @@ test_package_export_and_cleanup_logs() {
   grep -Fq "backup-20260101-120000-1.warnings" <<<"$targets"
   # Чужой файл в bundle не трогаем.
   ! grep -Fq "user_notes.txt" <<<"$targets"
+
+  # Автопоиск пакета по bundle + last_package.
+  discovered="$(
+    DOCKER_MIGRATE_STATE_DIR="$state" \
+      DOCKER_MIGRATE_BUNDLE_ROOT="$bundle" \
+      dm_discover_packages
+  )"
+  grep -Fq "$archive" <<<"$discovered" || grep -Fq "$(basename "$archive")" <<<"$discovered"
 }
 
 run_test "docker image save failure status is preserved" test_progress_propagates_failure

@@ -2662,7 +2662,16 @@ decision_port() {
 # Секреты (secret/iv/mac) пишутся только в файлы с правами 0600 внутри каталога 0700.
 
 dm_state_dir() {
-  local dir="${DOCKER_MIGRATE_STATE_DIR:-${HOME:-/tmp}/.docker_migrate}"
+  # Root с HOME=/home/user (su без «-», sudo) часто не может нормально писать в чужой home —
+  # держим состояние в /root/.docker_migrate, как и docker_migrate_work.
+  local dir="${DOCKER_MIGRATE_STATE_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "${HOME:-}" == /home/* ]]; then
+      dir="/root/.docker_migrate"
+    else
+      dir="${HOME:-/tmp}/.docker_migrate"
+    fi
+  fi
   mkdir -p "$dir" 2>/dev/null || true
   chmod 700 "$dir" 2>/dev/null || true
   printf '%s\n' "$dir"
@@ -2670,6 +2679,24 @@ dm_state_dir() {
 
 dm_last_package_pointer() {
   printf '%s/last_package.path\n' "$(dm_state_dir)"
+}
+
+# Все возможные каталоги состояния (для поиска last_package после смены HOME/пользователя).
+dm_state_dir_candidates() {
+  local -A seen=()
+  local d resolved
+  for d in \
+    "${DOCKER_MIGRATE_STATE_DIR:-}" \
+    "$(dm_state_dir)" \
+    "${HOME:-}/.docker_migrate" \
+    /root/.docker_migrate \
+    /home/*/.docker_migrate; do
+    [[ -n "$d" && -d "$d" ]] || continue
+    resolved="$(cd "$d" 2>/dev/null && pwd -P)" || resolved="$d"
+    [[ -z "${seen[$resolved]:-}" ]] || continue
+    seen[$resolved]=1
+    printf '%s\n' "$resolved"
+  done
 }
 
 dm_serve_state_path() {
@@ -3749,7 +3776,7 @@ dm_path_abs() {
 # Каталоги, которые создаёт/использует этот скрипт (выбор назначения и очистка).
 dm_owned_directories() {
   local -a raw=()
-  local p meta root hint
+  local p meta root hint st
   raw+=("$(dm_state_dir)")
   raw+=("${DOCKER_MIGRATE_LOG_DIR:-${HOME:-/tmp}/docker_migrate_logs}")
   raw+=("${DOCKER_MIGRATE_LOCK_BASE:-${HOME:-$(pwd)}/.docker_migrate_locks}")
@@ -3758,27 +3785,40 @@ dm_owned_directories() {
   if [[ -n "${DOCKER_MIGRATE_WORKDIR:-}" ]]; then
     raw+=("$DOCKER_MIGRATE_WORKDIR" "${DOCKER_MIGRATE_WORKDIR}/bundle")
   fi
-  if [[ -d /root/docker_migrate_work ]]; then
-    raw+=(/root/docker_migrate_work /root/docker_migrate_work/bundle)
-  fi
+  # Типичные пути backup от root (в т.ч. когда HOME=/home/... при EUID=0).
+  raw+=(/root/docker_migrate_work /root/docker_migrate_work/bundle)
+  raw+=(/root/.docker_migrate)
   if [[ -d "$(pwd)/bundle" ]]; then
     raw+=("$(pwd)/bundle")
   fi
+  hint="${HOME:-}/docker_migrate_work"
+  raw+=("$hint" "${hint}/bundle")
+  while IFS= read -r st || [[ -n "$st" ]]; do
+    [[ -n "$st" ]] || continue
+    raw+=("$st")
+    meta="$(cat "${st}/last_package.path" 2>/dev/null || true)"
+    meta="${meta//$'\r'/}"
+    meta="${meta#"${meta%%[![:space:]]*}"}"
+    meta="${meta%"${meta##*[![:space:]]}"}"
+    if [[ -n "$meta" && -e "$meta" ]]; then
+      raw+=("$(dirname "$meta")")
+    fi
+  done < <(dm_state_dir_candidates 2>/dev/null || true)
   meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
+  meta="${meta//$'\r'/}"
   if [[ -n "$meta" && -e "$meta" ]]; then
     raw+=("$(dirname "$meta")")
   fi
   root="$(serve_state_get root 2>/dev/null || true)"
   [[ -z "$root" ]] || raw+=("$root")
-  hint="${HOME:-}/docker_migrate_work"
-  if [[ -d "$hint" ]]; then
-    raw+=("$hint" "${hint}/bundle")
-  fi
 
   local -A seen=()
   for p in "${raw[@]}"; do
     [[ -n "$p" ]] || continue
-    p="$(dm_path_abs "$p" 2>/dev/null || printf '%s' "$p")"
+    # Не требуем -d заранее: путь может появиться после mkdir у вызывающего.
+    if [[ -d "$p" ]]; then
+      p="$(dm_path_abs "$p" 2>/dev/null || printf '%s' "$p")"
+    fi
     [[ -n "$p" ]] || continue
     [[ -z "${seen[$p]:-}" ]] || continue
     seen[$p]=1
@@ -3790,22 +3830,81 @@ dm_is_package_enc_name() {
   [[ "$(basename "$1")" == docker_migrate_*.tar.gz.enc ]]
 }
 
+dm_register_package_enc() {
+  # stdin unused; args: enc path → печатает абсолютный путь, если рядом есть .meta
+  local enc="$1" meta
+  [[ -f "$enc" ]] || return 1
+  dm_is_package_enc_name "$enc" || return 1
+  meta="$(dm_meta_path_for_archive "$enc" 2>/dev/null || true)"
+  [[ -n "$meta" && -f "$meta" ]] || return 1
+  dm_path_abs "$enc" 2>/dev/null || printf '%s\n' "$enc"
+}
+
+dm_enc_from_meta_pointer() {
+  local pointer="$1" enc name
+  [[ -f "$pointer" ]] || return 1
+  if [[ "$pointer" == *.tar.gz.enc ]]; then
+    printf '%s\n' "$pointer"
+    return 0
+  fi
+  [[ "$pointer" == *.meta ]] || return 1
+  enc="$(dm_meta_get "$pointer" archive_path 2>/dev/null || true)"
+  if [[ -n "$enc" && -f "$enc" ]]; then
+    printf '%s\n' "$enc"
+    return 0
+  fi
+  name="$(dm_meta_get "$pointer" archive 2>/dev/null || true)"
+  if [[ -n "$name" && -f "$(dirname "$pointer")/${name}" ]]; then
+    printf '%s\n' "$(dirname "$pointer")/${name}"
+    return 0
+  fi
+  # docker_migrate_X.meta → docker_migrate_X.tar.gz.enc
+  enc="${pointer%.meta}.tar.gz.enc"
+  [[ -f "$enc" ]] || return 1
+  printf '%s\n' "$enc"
+}
+
 # Печатает абсолютные пути к .enc с существующим .meta.
 dm_discover_packages() {
-  local dir enc meta
+  local dir enc pointer resolved
   local -A seen=()
+
+  _dm_emit_enc() {
+    local e="$1"
+    e="$(dm_register_package_enc "$e" 2>/dev/null || true)"
+    [[ -n "$e" ]] || return 0
+    [[ -z "${seen[$e]:-}" ]] || return 0
+    seen[$e]=1
+    printf '%s\n' "$e"
+  }
+
+  # 1) Указатели last_package из всех известных state-dir.
+  while IFS= read -r dir || [[ -n "$dir" ]]; do
+    [[ -n "$dir" ]] || continue
+    pointer="$(cat "${dir}/last_package.path" 2>/dev/null || true)"
+    pointer="${pointer//$'\r'/}"
+    pointer="${pointer#"${pointer%%[![:space:]]*}"}"
+    pointer="${pointer%"${pointer##*[![:space:]]}"}"
+    [[ -n "$pointer" ]] || continue
+    enc="$(dm_enc_from_meta_pointer "$pointer" 2>/dev/null || true)"
+    [[ -n "$enc" ]] || continue
+    _dm_emit_enc "$enc"
+  done < <(dm_state_dir_candidates 2>/dev/null || true)
+
+  # 2) Обход каталогов скрипта (включая /root/docker_migrate_work/bundle).
   while IFS= read -r dir || [[ -n "$dir" ]]; do
     [[ -d "$dir" ]] || continue
     for enc in "$dir"/docker_migrate_*.tar.gz.enc; do
       [[ -f "$enc" ]] || continue
-      meta="$(dm_meta_path_for_archive "$enc" 2>/dev/null || true)"
-      [[ -n "$meta" && -f "$meta" ]] || continue
-      enc="$(dm_path_abs "$enc" 2>/dev/null || printf '%s' "$enc")"
-      [[ -z "${seen[$enc]:-}" ]] || continue
-      seen[$enc]=1
-      printf '%s\n' "$enc"
+      _dm_emit_enc "$enc"
     done
+    while IFS= read -r enc || [[ -n "$enc" ]]; do
+      [[ -f "$enc" ]] || continue
+      _dm_emit_enc "$enc"
+    done < <(find "$dir" -maxdepth 2 -type f -name 'docker_migrate_*.tar.gz.enc' 2>/dev/null || true)
   done < <(dm_owned_directories)
+
+  unset -f _dm_emit_enc
 }
 
 # Выбор из аргументов-пунктов; ввод — с /dev/tty, чтобы не конфликтовать с пайпами.
@@ -3957,12 +4056,29 @@ package_export_main() {
         exit 1
       fi
     else
-      meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
-      if [[ -n "$meta" && -f "$meta" ]]; then
-        printf 'Последний пакет: %s\n' "$meta"
+      printf 'Автопоиск не нашёл пакеты. Проверены в том числе:\n'
+      printf '  · /root/docker_migrate_work/bundle\n'
+      printf '  · %s/docker_migrate_work/bundle\n' "${HOME:-~}"
+      printf '  · указатели last_package в ~/.docker_migrate и /root/.docker_migrate\n'
+      meta=""
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -f "${line}/last_package.path" ]] || continue
+        meta="$(cat "${line}/last_package.path" 2>/dev/null || true)"
+        meta="${meta//$'\r'/}"
+        [[ -n "$meta" && -e "$meta" ]] && break
+        meta=""
+      done < <(dm_state_dir_candidates 2>/dev/null || true)
+      if [[ -z "$meta" ]]; then
+        meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
+        meta="${meta//$'\r'/}"
+      fi
+      if [[ -n "$meta" && -e "$meta" ]]; then
+        printf 'Последний указатель: %s\n' "$meta"
         input="$(dm_read_tty "Путь к .enc/.meta [Enter = последний]: ")"
         input="${input:-$meta}"
       else
+        printf 'Укажите путь вручную (как в итоге backup), например:\n'
+        printf '  /root/docker_migrate_work/bundle/docker_migrate_....meta\n'
         input="$(dm_read_tty "Путь к .enc или .meta: ")"
       fi
     fi
