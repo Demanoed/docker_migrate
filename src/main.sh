@@ -31,6 +31,8 @@
 # --restore-offline=PATH офлайн-восстановление из .enc/.meta
 # --export-package      упаковать .enc+.meta+.plan в один архив
 # --cleanup             удалить только артефакты docker_migrate
+# --workdir=PATH        временные файлы backup (можно отдельный диск)
+# --output=PATH         каталог итогового .enc/.meta/.plan
 
 if [[ -z "${BASH_VERSINFO[0]:-}" ]] || ((BASH_VERSINFO[0] < 4)); then
   echo "[ERR] Нужен bash >= 4.0, сейчас: ${BASH_VERSION:-unknown}" >&2

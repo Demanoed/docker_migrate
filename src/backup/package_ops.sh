@@ -34,6 +34,7 @@ dm_owned_directories() {
   fi
   # Типичные пути backup от root (в т.ч. когда HOME=/home/... при EUID=0).
   raw+=(/root/docker_migrate_work /root/docker_migrate_work/bundle)
+  raw+=(/root/docker_migrate_bundle)
   raw+=(/root/.docker_migrate)
   if [[ -d "$(pwd)/bundle" ]]; then
     raw+=("$(pwd)/bundle")

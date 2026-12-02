@@ -100,6 +100,24 @@ while [[ $# -gt 0 ]]; do
       INCLUDE_LIST="${1:-}"
       [[ $# -gt 0 ]] && shift || true
       ;;
+    --workdir=*)
+      DOCKER_MIGRATE_WORKDIR="${1#*=}"
+      shift
+      ;;
+    --workdir)
+      shift
+      DOCKER_MIGRATE_WORKDIR="${1:-}"
+      [[ $# -gt 0 ]] && shift || true
+      ;;
+    --output=* | --bundle-root=*)
+      DOCKER_MIGRATE_BUNDLE_ROOT="${1#*=}"
+      shift
+      ;;
+    --output | --bundle-root)
+      shift
+      DOCKER_MIGRATE_BUNDLE_ROOT="${1:-}"
+      [[ $# -gt 0 ]] && shift || true
+      ;;
     -h | --help)
       show_help
       exit 0
@@ -112,23 +130,74 @@ while [[ $# -gt 0 ]]; do
 done
 
 #####################################
-# Bundle путь и ID
+# Каталоги: временные файлы (WORKDIR) и итоговый пакет (BUNDLE_ROOT) — можно на разных дисках
 #####################################
 DEFAULT_PORT="${PORT:-8080}"
 PORT="$(pick_free_port "$DEFAULT_PORT")"
-WORKDIR="${DOCKER_MIGRATE_WORKDIR:-$(pwd)}"
-# Root в чужом /home/... часто упирается в user quota / root_squash при записи .meta рядом с .enc.
+
+_default_workdir="$(pwd)"
+if [[ "${EUID:-$(id -u)}" -eq 0 && "$_default_workdir" == /home/* ]]; then
+  _default_workdir="/root/docker_migrate_work"
+fi
+[[ -n "${DOCKER_MIGRATE_WORKDIR:-}" ]] || DOCKER_MIGRATE_WORKDIR=""
+[[ -n "${DOCKER_MIGRATE_BUNDLE_ROOT:-}" ]] || DOCKER_MIGRATE_BUNDLE_ROOT=""
+
+if [[ -z "${DOCKER_MIGRATE_WORKDIR}" || -z "${DOCKER_MIGRATE_BUNDLE_ROOT}" ]]; then
+  if [[ -t 0 || -r /dev/tty ]]; then
+    printf '\n'
+    printf 'На сервере может быть несколько дисков — выберите, куда писать данные.\n'
+    printf 'Временные файлы (тома, образы, сжатие) и итоговый .enc могут быть на разных дисках.\n\n'
+    dm_print_disk_menu
+    printf '\n'
+    if [[ -z "${DOCKER_MIGRATE_WORKDIR}" ]]; then
+      WORKDIR="$(dm_prompt_storage_path \
+        "Временный каталог [Enter=${_default_workdir}]: " \
+        "$_default_workdir" \
+        "docker_migrate_work")" || exit 1
+      DOCKER_MIGRATE_WORKDIR="$WORKDIR"
+    fi
+    if [[ -z "${DOCKER_MIGRATE_BUNDLE_ROOT}" ]]; then
+      _default_output="${DOCKER_MIGRATE_WORKDIR}/bundle"
+      BUNDLE_ROOT="$(dm_prompt_storage_path \
+        "Каталог итогового пакета .enc/.meta/.plan [Enter=${_default_output}]: " \
+        "$_default_output" \
+        "docker_migrate_bundle")" || exit 1
+      DOCKER_MIGRATE_BUNDLE_ROOT="$BUNDLE_ROOT"
+    fi
+  fi
+fi
+
+WORKDIR="${DOCKER_MIGRATE_WORKDIR:-$_default_workdir}"
+# Root в чужом /home/... — не держим workdir там, если путь всё ещё «сырой» pwd.
 if [[ -z "${DOCKER_MIGRATE_WORKDIR:-}" && "${EUID:-$(id -u)}" -eq 0 && "$WORKDIR" == /home/* ]]; then
   WORKDIR="/root/docker_migrate_work"
-  mkdir -p "$WORKDIR"
-  warn_user "Запуск от root из домашнего каталога пользователя — рабочий каталог: ${WORKDIR} (или задайте DOCKER_MIGRATE_WORKDIR)"
+  warn_user "Запуск от root из /home — временный каталог: ${WORKDIR}"
 fi
+BUNDLE_ROOT="${DOCKER_MIGRATE_BUNDLE_ROOT:-${WORKDIR}/bundle}"
+
+mkdir -p "$WORKDIR" "$BUNDLE_ROOT" || {
+  error_user "Не удалось создать WORKDIR/BUNDLE_ROOT" "WORKDIR=${WORKDIR} BUNDLE_ROOT=${BUNDLE_ROOT}"
+  exit 1
+}
+WORKDIR="$(cd "$WORKDIR" && pwd -P)"
+BUNDLE_ROOT="$(cd "$BUNDLE_ROOT" && pwd -P)"
+export DOCKER_MIGRATE_WORKDIR="$WORKDIR"
+export DOCKER_MIGRATE_BUNDLE_ROOT="$BUNDLE_ROOT"
+
+if ! ensure_free_space "$WORKDIR" $((2 * 1024 * 1024 * 1024)) "временные файлы миграции"; then
+  warn_user "На диске временного каталога мало места (<2GiB свободно): ${WORKDIR} — лучше выбрать другой диск"
+fi
+if [[ "$(df -Pk "$WORKDIR" 2>/dev/null | awk 'NR==2{print $1}')" != "$(df -Pk "$BUNDLE_ROOT" 2>/dev/null | awk 'NR==2{print $1}')" ]]; then
+  detail "временные файлы и итоговый пакет на разных устройствах：tmp=$(df -Pk "$WORKDIR" 2>/dev/null | awk 'NR==2{print $1}') → out=$(df -Pk "$BUNDLE_ROOT" 2>/dev/null | awk 'NR==2{print $1}')"
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RID="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)"
-BUNDLE_ROOT="${DOCKER_MIGRATE_BUNDLE_ROOT:-${WORKDIR}/bundle}"
-BUNDLE="${BUNDLE_ROOT}/${RID}"
+# Промежуточные данные на WORKDIR (часто большой диск); .enc/.meta/.plan — в BUNDLE_ROOT.
+BUNDLE="${WORKDIR}/${RID}"
 mkdir -p "${BUNDLE}"/{runs,volumes,binds,compose,meta,networks}
-detail "рабочий каталог пакета миграции：${BUNDLE}"
+detail "временный каталог：${BUNDLE}"
+detail "итоговый пакет будет в：${BUNDLE_ROOT}"
 
 #####################################
 # блокировка при параллельном доступе：Чтобы два экземпляра на одной машине не мешали друг другу

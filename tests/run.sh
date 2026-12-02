@@ -1540,6 +1540,17 @@ test_package_meta_round_trip() {
   [[ "$DM_PKG_FRAGMENT" == "$fragment" ]]
 }
 
+test_disk_mount_listing_and_storage_defaults() {
+  local line
+  # Функция не должна падать; на CI/в контейнере обычно есть хотя бы /
+  while IFS=$'\t' read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" == *$'\t'* ]]
+  done < <(dm_list_writable_mounts)
+  # free_disk_bytes для / или tmp
+  free_disk_bytes / >/dev/null || free_disk_bytes /tmp >/dev/null
+}
+
 test_package_export_and_cleanup_logs() {
   local tmp bundle logs state archive meta plan out fragment targets pass_file listing discovered
   tmp="$(mktemp -d)"
@@ -1654,6 +1665,7 @@ run_test "stale Compose label paths can be overridden" test_compose_resolve_stal
 run_test "health-check wait covers the first check of slow images" test_health_wait_covers_the_first_check
 run_test "package meta write/load keeps archive path and fragment" test_package_meta_round_trip
 run_test "package export and cleanup include utility logs only" test_package_export_and_cleanup_logs
+run_test "disk mount listing works for multi-disk path choice" test_disk_mount_listing_and_storage_defaults
 
 printf '\nTests: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 ((FAIL_COUNT == 0))

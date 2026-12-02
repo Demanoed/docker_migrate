@@ -158,6 +158,7 @@ show_help() {
   cat <<'HLP'
 Использование:
   bash docker_migrate_perfect.sh [--backup] [--no-stop] [--include=name1,name2] [--verbose]
+  bash docker_migrate_perfect.sh --backup --workdir=/mnt/big/tmp --output=/mnt/backup/bundle
   bash docker_migrate_perfect.sh --serve [путь_к_.enc|.meta]
   bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
@@ -168,6 +169,8 @@ show_help() {
 
   --verbose                 подробный вывод на экран (иначе детали только в журнале)
   --backup                  создать зашифрованный пакет (без автозапуска HTTP)
+  --workdir=PATH            временный каталог (тома/образы/сжатие); можно другой диск
+  --output=PATH             каталог итогового .enc/.meta/.plan (синоним --bundle-root)
   --serve / --serve-start   запустить сервер раздачи пакета
   --serve-stop              остановить сервер раздачи
   --restore[=URL]           восстановление через сеть по ссылке
@@ -195,8 +198,8 @@ show_help() {
                             если compose-файлы не там, куда указывают метки Docker
                             (часто после 1Panel): project:/path,project2:/other
                             пример: DOCKER_MIGRATE_COMPOSE_PATHS=n8n:/n8n
-  DOCKER_MIGRATE_WORKDIR    каталог работы (по умолчанию pwd; для root не /home/...)
-  DOCKER_MIGRATE_BUNDLE_ROOT каталог для bundle/.enc (по умолчанию $WORKDIR/bundle)
+  DOCKER_MIGRATE_WORKDIR    временный каталог (при backup в TTY спросит, если не задан)
+  DOCKER_MIGRATE_BUNDLE_ROOT каталог итогового .enc (можно другой диск, чем WORKDIR)
   RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
   RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 

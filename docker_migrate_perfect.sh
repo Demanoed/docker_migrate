@@ -31,6 +31,8 @@
 # --restore-offline=PATH офлайн-восстановление из .enc/.meta
 # --export-package      упаковать .enc+.meta+.plan в один архив
 # --cleanup             удалить только артефакты docker_migrate
+# --workdir=PATH        временные файлы backup (можно отдельный диск)
+# --output=PATH         каталог итогового .enc/.meta/.plan
 
 if [[ -z "${BASH_VERSINFO[0]:-}" ]] || ((BASH_VERSINFO[0] < 4)); then
   echo "[ERR] Нужен bash >= 4.0, сейчас: ${BASH_VERSION:-unknown}" >&2
@@ -627,6 +629,7 @@ show_help() {
   cat <<'HLP'
 Использование:
   bash docker_migrate_perfect.sh [--backup] [--no-stop] [--include=name1,name2] [--verbose]
+  bash docker_migrate_perfect.sh --backup --workdir=/mnt/big/tmp --output=/mnt/backup/bundle
   bash docker_migrate_perfect.sh --serve [путь_к_.enc|.meta]
   bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
@@ -637,6 +640,8 @@ show_help() {
 
   --verbose                 подробный вывод на экран (иначе детали только в журнале)
   --backup                  создать зашифрованный пакет (без автозапуска HTTP)
+  --workdir=PATH            временный каталог (тома/образы/сжатие); можно другой диск
+  --output=PATH             каталог итогового .enc/.meta/.plan (синоним --bundle-root)
   --serve / --serve-start   запустить сервер раздачи пакета
   --serve-stop              остановить сервер раздачи
   --restore[=URL]           восстановление через сеть по ссылке
@@ -664,8 +669,8 @@ show_help() {
                             если compose-файлы не там, куда указывают метки Docker
                             (часто после 1Panel): project:/path,project2:/other
                             пример: DOCKER_MIGRATE_COMPOSE_PATHS=n8n:/n8n
-  DOCKER_MIGRATE_WORKDIR    каталог работы (по умолчанию pwd; для root не /home/...)
-  DOCKER_MIGRATE_BUNDLE_ROOT каталог для bundle/.enc (по умолчанию $WORKDIR/bundle)
+  DOCKER_MIGRATE_WORKDIR    временный каталог (при backup в TTY спросит, если не задан)
+  DOCKER_MIGRATE_BUNDLE_ROOT каталог итогового .enc (можно другой диск, чем WORKDIR)
   RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
   RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 
@@ -807,6 +812,95 @@ ensure_free_space() {
   error_user "недостаточно места на диске：${label}требуется примерно $(human "$need")，${dir} на диске осталось $(human "$free")" \
     "выполнение df -h Освободите место на диске и повторите"
   return 1
+}
+
+# Точки монтирования с свободным местом (несколько дисков). Печатает: mount<TAB>avail_human<TAB>fstype<TAB>size_human
+dm_list_writable_mounts() {
+  local line fs size avail mount
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == Filesystem* || "$line" == Файловая* ]] && continue
+    # GNU df -PTh: fs type size used avail use% mount
+    # BusyBox df -Ph:  fs size used avail use% mount (без type)
+    if awk '{exit !($2 ~ /^[0-9.]+[KMGTP%]?$/)}' <<<"$line"; then
+      fs="?"
+      size="$(awk '{print $2}' <<<"$line")"
+      avail="$(awk '{print $4}' <<<"$line")"
+      mount="$(awk '{for(i=6;i<=NF;i++) printf "%s%s", $i, (i<NF?OFS:ORS)}' <<<"$line")"
+    else
+      fs="$(awk '{print $2}' <<<"$line")"
+      size="$(awk '{print $3}' <<<"$line")"
+      avail="$(awk '{print $5}' <<<"$line")"
+      mount="$(awk '{for(i=7;i<=NF;i++) printf "%s%s", $i, (i<NF?OFS:ORS)}' <<<"$line")"
+    fi
+    mount="${mount%"${mount##*[![:space:]]}"}"
+    [[ -n "$mount" && -d "$mount" ]] || continue
+    case "$fs" in
+      tmpfs | devtmpfs | squashfs | overlay | fuse.portal | iso9660 | udf) continue ;;
+    esac
+    case "$mount" in
+      /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /run | /run/* | /boot | /boot/*) continue ;;
+    esac
+    [[ -w "$mount" ]] || continue
+    printf '%s\t%s\t%s\t%s\n' "$mount" "$avail" "$fs" "$size"
+  done < <(df -PTh 2>/dev/null || df -Ph 2>/dev/null || true)
+}
+
+dm_print_disk_menu() {
+  local i=1 mount avail fs size
+  printf 'Доступные диски / точки монтирования (свободное место):\n'
+  while IFS=$'\t' read -r mount avail fs size || [[ -n "$mount" ]]; do
+    [[ -n "$mount" ]] || continue
+    printf '  %d) %-28s свободно %-8s (%s, всего %s)\n' "$i" "$mount" "$avail" "$fs" "$size"
+    i=$((i + 1))
+  done < <(dm_list_writable_mounts)
+  if ((i == 1)); then
+    printf '  (не удалось получить список — укажите путь вручную)\n'
+  fi
+  printf '  Ввод: номер диска, или полный путь к каталогу\n'
+}
+
+# Выбор пути: номер из dm_list_writable_mounts или произвольный путь. Печатает абсолютный путь.
+# args: prompt default_path [subdir_under_mount]
+dm_prompt_storage_path() {
+  local prompt="$1" default_path="${2:-}" subdir="${3:-}"
+  local -a mounts=()
+  local pick mount avail fs size resolved target free tty="/dev/tty"
+  [[ -r "$tty" ]] || tty="/dev/stdin"
+
+  while IFS=$'\t' read -r mount avail fs size || [[ -n "$mount" ]]; do
+    [[ -n "$mount" ]] || continue
+    mounts+=("$mount")
+  done < <(dm_list_writable_mounts)
+
+  read -rp "$prompt" pick <"$tty" || true
+  pick="${pick:-$default_path}"
+  [[ -n "$pick" ]] || return 1
+
+  if [[ "$pick" =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#mounts[@]})); then
+    target="${mounts[$((pick - 1))]}"
+    [[ -z "$subdir" ]] || target="${target%/}/${subdir}"
+  else
+    target="$pick"
+  fi
+  if [[ "$target" != /* ]]; then
+    target="$(pwd -P)/$target"
+  fi
+  mkdir -p "$target" 2>/dev/null || {
+    error_user "Не удалось создать каталог: $target" "Проверьте права и существование диска"
+    return 1
+  }
+  [[ -w "$target" ]] || {
+    error_user "Каталог недоступен для записи: $target"
+    return 1
+  }
+  resolved="$(cd "$target" && pwd -P)" || resolved="$target"
+  free="$(free_disk_bytes "$resolved" || true)"
+  if [[ "$free" =~ ^[0-9]+$ ]]; then
+    detail "выбран путь ${resolved} · свободно $(human "$free")"
+  else
+    detail "выбран путь ${resolved}"
+  fi
+  printf '%s\n' "$resolved"
 }
 
 # Отображение прогресса и форматирование времени：общий для главного скрипта и сгенерированного restore。
@@ -3787,6 +3881,7 @@ dm_owned_directories() {
   fi
   # Типичные пути backup от root (в т.ч. когда HOME=/home/... при EUID=0).
   raw+=(/root/docker_migrate_work /root/docker_migrate_work/bundle)
+  raw+=(/root/docker_migrate_bundle)
   raw+=(/root/.docker_migrate)
   if [[ -d "$(pwd)/bundle" ]]; then
     raw+=("$(pwd)/bundle")
@@ -11394,6 +11489,24 @@ while [[ $# -gt 0 ]]; do
       INCLUDE_LIST="${1:-}"
       [[ $# -gt 0 ]] && shift || true
       ;;
+    --workdir=*)
+      DOCKER_MIGRATE_WORKDIR="${1#*=}"
+      shift
+      ;;
+    --workdir)
+      shift
+      DOCKER_MIGRATE_WORKDIR="${1:-}"
+      [[ $# -gt 0 ]] && shift || true
+      ;;
+    --output=* | --bundle-root=*)
+      DOCKER_MIGRATE_BUNDLE_ROOT="${1#*=}"
+      shift
+      ;;
+    --output | --bundle-root)
+      shift
+      DOCKER_MIGRATE_BUNDLE_ROOT="${1:-}"
+      [[ $# -gt 0 ]] && shift || true
+      ;;
     -h | --help)
       show_help
       exit 0
@@ -11406,23 +11519,74 @@ while [[ $# -gt 0 ]]; do
 done
 
 #####################################
-# Bundle путь и ID
+# Каталоги: временные файлы (WORKDIR) и итоговый пакет (BUNDLE_ROOT) — можно на разных дисках
 #####################################
 DEFAULT_PORT="${PORT:-8080}"
 PORT="$(pick_free_port "$DEFAULT_PORT")"
-WORKDIR="${DOCKER_MIGRATE_WORKDIR:-$(pwd)}"
-# Root в чужом /home/... часто упирается в user quota / root_squash при записи .meta рядом с .enc.
+
+_default_workdir="$(pwd)"
+if [[ "${EUID:-$(id -u)}" -eq 0 && "$_default_workdir" == /home/* ]]; then
+  _default_workdir="/root/docker_migrate_work"
+fi
+[[ -n "${DOCKER_MIGRATE_WORKDIR:-}" ]] || DOCKER_MIGRATE_WORKDIR=""
+[[ -n "${DOCKER_MIGRATE_BUNDLE_ROOT:-}" ]] || DOCKER_MIGRATE_BUNDLE_ROOT=""
+
+if [[ -z "${DOCKER_MIGRATE_WORKDIR}" || -z "${DOCKER_MIGRATE_BUNDLE_ROOT}" ]]; then
+  if [[ -t 0 || -r /dev/tty ]]; then
+    printf '\n'
+    printf 'На сервере может быть несколько дисков — выберите, куда писать данные.\n'
+    printf 'Временные файлы (тома, образы, сжатие) и итоговый .enc могут быть на разных дисках.\n\n'
+    dm_print_disk_menu
+    printf '\n'
+    if [[ -z "${DOCKER_MIGRATE_WORKDIR}" ]]; then
+      WORKDIR="$(dm_prompt_storage_path \
+        "Временный каталог [Enter=${_default_workdir}]: " \
+        "$_default_workdir" \
+        "docker_migrate_work")" || exit 1
+      DOCKER_MIGRATE_WORKDIR="$WORKDIR"
+    fi
+    if [[ -z "${DOCKER_MIGRATE_BUNDLE_ROOT}" ]]; then
+      _default_output="${DOCKER_MIGRATE_WORKDIR}/bundle"
+      BUNDLE_ROOT="$(dm_prompt_storage_path \
+        "Каталог итогового пакета .enc/.meta/.plan [Enter=${_default_output}]: " \
+        "$_default_output" \
+        "docker_migrate_bundle")" || exit 1
+      DOCKER_MIGRATE_BUNDLE_ROOT="$BUNDLE_ROOT"
+    fi
+  fi
+fi
+
+WORKDIR="${DOCKER_MIGRATE_WORKDIR:-$_default_workdir}"
+# Root в чужом /home/... — не держим workdir там, если путь всё ещё «сырой» pwd.
 if [[ -z "${DOCKER_MIGRATE_WORKDIR:-}" && "${EUID:-$(id -u)}" -eq 0 && "$WORKDIR" == /home/* ]]; then
   WORKDIR="/root/docker_migrate_work"
-  mkdir -p "$WORKDIR"
-  warn_user "Запуск от root из домашнего каталога пользователя — рабочий каталог: ${WORKDIR} (или задайте DOCKER_MIGRATE_WORKDIR)"
+  warn_user "Запуск от root из /home — временный каталог: ${WORKDIR}"
 fi
+BUNDLE_ROOT="${DOCKER_MIGRATE_BUNDLE_ROOT:-${WORKDIR}/bundle}"
+
+mkdir -p "$WORKDIR" "$BUNDLE_ROOT" || {
+  error_user "Не удалось создать WORKDIR/BUNDLE_ROOT" "WORKDIR=${WORKDIR} BUNDLE_ROOT=${BUNDLE_ROOT}"
+  exit 1
+}
+WORKDIR="$(cd "$WORKDIR" && pwd -P)"
+BUNDLE_ROOT="$(cd "$BUNDLE_ROOT" && pwd -P)"
+export DOCKER_MIGRATE_WORKDIR="$WORKDIR"
+export DOCKER_MIGRATE_BUNDLE_ROOT="$BUNDLE_ROOT"
+
+if ! ensure_free_space "$WORKDIR" $((2 * 1024 * 1024 * 1024)) "временные файлы миграции"; then
+  warn_user "На диске временного каталога мало места (<2GiB свободно): ${WORKDIR} — лучше выбрать другой диск"
+fi
+if [[ "$(df -Pk "$WORKDIR" 2>/dev/null | awk 'NR==2{print $1}')" != "$(df -Pk "$BUNDLE_ROOT" 2>/dev/null | awk 'NR==2{print $1}')" ]]; then
+  detail "временные файлы и итоговый пакет на разных устройствах：tmp=$(df -Pk "$WORKDIR" 2>/dev/null | awk 'NR==2{print $1}') → out=$(df -Pk "$BUNDLE_ROOT" 2>/dev/null | awk 'NR==2{print $1}')"
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RID="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)"
-BUNDLE_ROOT="${DOCKER_MIGRATE_BUNDLE_ROOT:-${WORKDIR}/bundle}"
-BUNDLE="${BUNDLE_ROOT}/${RID}"
+# Промежуточные данные на WORKDIR (часто большой диск); .enc/.meta/.plan — в BUNDLE_ROOT.
+BUNDLE="${WORKDIR}/${RID}"
 mkdir -p "${BUNDLE}"/{runs,volumes,binds,compose,meta,networks}
-detail "рабочий каталог пакета миграции：${BUNDLE}"
+detail "временный каталог：${BUNDLE}"
+detail "итоговый пакет будет в：${BUNDLE_ROOT}"
 
 #####################################
 # блокировка при параллельном доступе：Чтобы два экземпляра на одной машине не мешали друг другу
@@ -12611,14 +12775,16 @@ ENCRYPTED_TAR_PATH="${SINGLE_TAR_PATH}.enc"
 ENCRYPTED_PARTIAL_PATH="${ENCRYPTED_TAR_PATH}.partial.$$"
 # Максимальный размер шифрованного пакета примерно равен размеру открытого каталога（Слои образа обычно уже сжаты）。
 bundle_plain_bytes="$(du -sk "$BUNDLE" 2>/dev/null | awk '{ printf "%.0f\n", $1 * 1024 }')"
+# Итоговый .enc пишется на BUNDLE_ROOT; исходные данные для tar лежат в WORKDIR/${RID}.
 if ! ensure_free_space "$BUNDLE_ROOT" "${bundle_plain_bytes:-0}" "создать зашифрованный пакет миграции"; then
   exit 1
 fi
+mkdir -p "$BUNDLE_ROOT" || exit 1
 PACK_COUNT_FILE="${ENCRYPTED_PARTIAL_PATH}.count"
 if ! BUNDLE_DIGESTS="$(DM_PROGRESS_HINT="идёт сжатие，При большом объёме данных — несколько минут" \
   run_with_progress "сжать и зашифровать" "count:${PACK_COUNT_FILE}" "${bundle_plain_bytes:-0}" \
   bundle_pack_encrypt_directory \
-  "$BUNDLE_ROOT" "$RID" "$ENCRYPTED_PARTIAL_PATH" \
+  "$WORKDIR" "$RID" "$ENCRYPTED_PARTIAL_PATH" \
   "$BUNDLE_ENCRYPTION_KEY" "$BUNDLE_MAC_KEY" "$BUNDLE_IV" "$PACK_COUNT_FILE")"; then
   rm -f "$PACK_COUNT_FILE"
   fail_with_output "Сбой сжатия или шифрования пакета миграции" "$(log_tail_text)" "выполнение df -h проверьте место на диске и повторите"

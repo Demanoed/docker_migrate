@@ -165,14 +165,16 @@ ENCRYPTED_TAR_PATH="${SINGLE_TAR_PATH}.enc"
 ENCRYPTED_PARTIAL_PATH="${ENCRYPTED_TAR_PATH}.partial.$$"
 # Максимальный размер шифрованного пакета примерно равен размеру открытого каталога（Слои образа обычно уже сжаты）。
 bundle_plain_bytes="$(du -sk "$BUNDLE" 2>/dev/null | awk '{ printf "%.0f\n", $1 * 1024 }')"
+# Итоговый .enc пишется на BUNDLE_ROOT; исходные данные для tar лежат в WORKDIR/${RID}.
 if ! ensure_free_space "$BUNDLE_ROOT" "${bundle_plain_bytes:-0}" "создать зашифрованный пакет миграции"; then
   exit 1
 fi
+mkdir -p "$BUNDLE_ROOT" || exit 1
 PACK_COUNT_FILE="${ENCRYPTED_PARTIAL_PATH}.count"
 if ! BUNDLE_DIGESTS="$(DM_PROGRESS_HINT="идёт сжатие，При большом объёме данных — несколько минут" \
   run_with_progress "сжать и зашифровать" "count:${PACK_COUNT_FILE}" "${bundle_plain_bytes:-0}" \
   bundle_pack_encrypt_directory \
-  "$BUNDLE_ROOT" "$RID" "$ENCRYPTED_PARTIAL_PATH" \
+  "$WORKDIR" "$RID" "$ENCRYPTED_PARTIAL_PATH" \
   "$BUNDLE_ENCRYPTION_KEY" "$BUNDLE_MAC_KEY" "$BUNDLE_IV" "$PACK_COUNT_FILE")"; then
   rm -f "$PACK_COUNT_FILE"
   fail_with_output "Сбой сжатия или шифрования пакета миграции" "$(log_tail_text)" "выполнение df -h проверьте место на диске и повторите"

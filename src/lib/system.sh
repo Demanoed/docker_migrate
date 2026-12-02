@@ -132,3 +132,92 @@ ensure_free_space() {
     "выполнение df -h Освободите место на диске и повторите"
   return 1
 }
+
+# Точки монтирования с свободным местом (несколько дисков). Печатает: mount<TAB>avail_human<TAB>fstype<TAB>size_human
+dm_list_writable_mounts() {
+  local line fs size avail mount
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == Filesystem* || "$line" == Файловая* ]] && continue
+    # GNU df -PTh: fs type size used avail use% mount
+    # BusyBox df -Ph:  fs size used avail use% mount (без type)
+    if awk '{exit !($2 ~ /^[0-9.]+[KMGTP%]?$/)}' <<<"$line"; then
+      fs="?"
+      size="$(awk '{print $2}' <<<"$line")"
+      avail="$(awk '{print $4}' <<<"$line")"
+      mount="$(awk '{for(i=6;i<=NF;i++) printf "%s%s", $i, (i<NF?OFS:ORS)}' <<<"$line")"
+    else
+      fs="$(awk '{print $2}' <<<"$line")"
+      size="$(awk '{print $3}' <<<"$line")"
+      avail="$(awk '{print $5}' <<<"$line")"
+      mount="$(awk '{for(i=7;i<=NF;i++) printf "%s%s", $i, (i<NF?OFS:ORS)}' <<<"$line")"
+    fi
+    mount="${mount%"${mount##*[![:space:]]}"}"
+    [[ -n "$mount" && -d "$mount" ]] || continue
+    case "$fs" in
+      tmpfs | devtmpfs | squashfs | overlay | fuse.portal | iso9660 | udf) continue ;;
+    esac
+    case "$mount" in
+      /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /run | /run/* | /boot | /boot/*) continue ;;
+    esac
+    [[ -w "$mount" ]] || continue
+    printf '%s\t%s\t%s\t%s\n' "$mount" "$avail" "$fs" "$size"
+  done < <(df -PTh 2>/dev/null || df -Ph 2>/dev/null || true)
+}
+
+dm_print_disk_menu() {
+  local i=1 mount avail fs size
+  printf 'Доступные диски / точки монтирования (свободное место):\n'
+  while IFS=$'\t' read -r mount avail fs size || [[ -n "$mount" ]]; do
+    [[ -n "$mount" ]] || continue
+    printf '  %d) %-28s свободно %-8s (%s, всего %s)\n' "$i" "$mount" "$avail" "$fs" "$size"
+    i=$((i + 1))
+  done < <(dm_list_writable_mounts)
+  if ((i == 1)); then
+    printf '  (не удалось получить список — укажите путь вручную)\n'
+  fi
+  printf '  Ввод: номер диска, или полный путь к каталогу\n'
+}
+
+# Выбор пути: номер из dm_list_writable_mounts или произвольный путь. Печатает абсолютный путь.
+# args: prompt default_path [subdir_under_mount]
+dm_prompt_storage_path() {
+  local prompt="$1" default_path="${2:-}" subdir="${3:-}"
+  local -a mounts=()
+  local pick mount avail fs size resolved target free tty="/dev/tty"
+  [[ -r "$tty" ]] || tty="/dev/stdin"
+
+  while IFS=$'\t' read -r mount avail fs size || [[ -n "$mount" ]]; do
+    [[ -n "$mount" ]] || continue
+    mounts+=("$mount")
+  done < <(dm_list_writable_mounts)
+
+  read -rp "$prompt" pick <"$tty" || true
+  pick="${pick:-$default_path}"
+  [[ -n "$pick" ]] || return 1
+
+  if [[ "$pick" =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#mounts[@]})); then
+    target="${mounts[$((pick - 1))]}"
+    [[ -z "$subdir" ]] || target="${target%/}/${subdir}"
+  else
+    target="$pick"
+  fi
+  if [[ "$target" != /* ]]; then
+    target="$(pwd -P)/$target"
+  fi
+  mkdir -p "$target" 2>/dev/null || {
+    error_user "Не удалось создать каталог: $target" "Проверьте права и существование диска"
+    return 1
+  }
+  [[ -w "$target" ]] || {
+    error_user "Каталог недоступен для записи: $target"
+    return 1
+  }
+  resolved="$(cd "$target" && pwd -P)" || resolved="$target"
+  free="$(free_disk_bytes "$resolved" || true)"
+  if [[ "$free" =~ ^[0-9]+$ ]]; then
+    detail "выбран путь ${resolved} · свободно $(human "$free")"
+  else
+    detail "выбран путь ${resolved}"
+  fi
+  printf '%s\n' "$resolved"
+}
