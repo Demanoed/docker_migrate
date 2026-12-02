@@ -1524,6 +1524,22 @@ test_health_wait_covers_the_first_check() {
   [[ "$(health_wait_seconds 60 a)" == "60" ]]
 }
 
+test_package_meta_round_trip() {
+  local tmp archive meta fragment loaded
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  archive="${tmp}/docker_migrate_test_Ab12.tar.gz.enc"
+  printf 'cipher' >"$archive"
+  fragment='#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&enc=aes-256-ctr-hmac-sha256-v1&secret=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&iv=cccccccccccccccccccccccccccccccc&mac=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
+  [[ "$(dm_resolve_existing_path "$archive")" == "$(readlink -f "$archive" 2>/dev/null || realpath "$archive")" ]]
+  meta="$(DOCKER_MIGRATE_STATE_DIR="${tmp}/state" dm_write_package_meta "$archive" "" "$fragment")"
+  [[ -f "$meta" ]]
+  [[ "$(stat -c '%a' "$meta" 2>/dev/null || stat -f '%OLp' "$meta")" =~ ^600$|^0600$ ]]
+  dm_load_package_meta "$meta"
+  [[ "$DM_PKG_ARCHIVE" == "$(dm_resolve_existing_path "$archive")" ]]
+  [[ "$DM_PKG_FRAGMENT" == "$fragment" ]]
+}
+
 run_test "docker image save failure status is preserved" test_progress_propagates_failure
 run_test "plain activity progress preserves failure status" test_activity_progress_plain_failure_contract
 run_test "progress percentages are shown only for known totals" test_progress_render_reports_only_real_percentages
@@ -1582,6 +1598,7 @@ run_test "unreachable old server is explained before downloading" test_probe_sou
 run_test "Compose config file labels split on commas" test_compose_config_files_split
 run_test "stale Compose label paths can be overridden" test_compose_resolve_stale_label_paths
 run_test "health-check wait covers the first check of slow images" test_health_wait_covers_the_first_check
+run_test "package meta write/load keeps archive path and fragment" test_package_meta_round_trip
 
 printf '\nTests: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 ((FAIL_COUNT == 0))

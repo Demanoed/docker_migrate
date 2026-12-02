@@ -16,16 +16,18 @@ dm_serve_state_path() {
   printf '%s/serve.state\n' "$(dm_state_dir)"
 }
 
-# Нормализует путь и отклоняет пустые/опасные значения. Не следует за symlink целиком
-# для несуществующих хвостов — проверяет, что итоговый путь абсолютный и без NUL.
+# Нормализует путь и отклоняет пустые/опасные значения.
+# Важно: нельзя использовать *$'\0'* в [[ ]] / case — в bash NUL обрезает шаблон до «*»,
+# и проверка начинает совпадать с любым путём (ложный «архив не найден»).
 dm_resolve_existing_path() {
   local raw="$1" resolved=""
-  [[ -n "$raw" && "$raw" != *$'\0'* ]] || return 1
-  if command -v realpath >/dev/null 2>&1; then
-    resolved="$(realpath -e "$raw" 2>/dev/null || true)"
-  fi
-  if [[ -z "$resolved" ]] && command -v readlink >/dev/null 2>&1; then
+  [[ -n "$raw" ]] || return 1
+  # BusyBox realpath не знает -e и трактует его как имя файла; GNU realpath без флагов достаточен.
+  if command -v readlink >/dev/null 2>&1; then
     resolved="$(readlink -f "$raw" 2>/dev/null || true)"
+  fi
+  if [[ -z "$resolved" ]] && command -v realpath >/dev/null 2>&1; then
+    resolved="$(realpath "$raw" 2>/dev/null || true)"
   fi
   if [[ -z "$resolved" && -e "$raw" ]]; then
     if [[ "$raw" == /* ]]; then
@@ -36,7 +38,7 @@ dm_resolve_existing_path() {
   fi
   [[ -n "$resolved" && "$resolved" == /* && -e "$resolved" ]] || return 1
   case "$resolved" in
-    *'..'* | *$'\0'*) return 1 ;;
+    *'..'*) return 1 ;;
   esac
   printf '%s\n' "$resolved"
 }
@@ -190,11 +192,11 @@ dm_load_package_meta() {
   [[ "$fragment" == \#sha256=* ]] || return 1
   [[ "$archive_name" == *.tar.gz.enc ]] || return 1
   case "$archive_name" in
-    */* | *..* | *$'\0'*) return 1 ;;
+    */* | *..*) return 1 ;;
   esac
   if [[ -n "$plan_name" ]]; then
     case "$plan_name" in
-      */* | *..* | *$'\0'*) return 1 ;;
+      */* | *..*) return 1 ;;
     esac
   fi
 
