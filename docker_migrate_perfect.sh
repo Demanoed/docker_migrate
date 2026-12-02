@@ -1,42 +1,44 @@
 #!/usr/bin/env bash
-# docker_migrate_perfect.sh — Docker 容器一键迁移（源服务器使用）
+# docker_migrate_perfect.sh — миграция Docker-контейнеров (исходный сервер / восстановление)
 #
-# 依赖：bash >= 4.0（需要关联数组 declare -A 和 mapfile）
-# macOS 用户请用 Homebrew bash: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh
+# Требования: bash >= 4.0 (declare -A, mapfile)
+# macOS: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh
 #
-# 功能概要：
-# 1. 自动检测并安装依赖（docker / jq / python3 / tar / gzip / curl / openssl）
-# 2. 按“独立容器 / docker compose 容器组”展示并选择要迁移的容器
-# 3. 打包：镜像、命名卷、绑定目录、（可用的）Compose 配置
-# 4. 生成 manifest.json 和 restore.sh
-# 5. 加密迁移包后启动带安全随机路径的 HTTP 服务；退出时关闭 HTTP、重启停机容器、清理临时文件
+# Возможности:
+# 1. Автопроверка и установка зависимостей (docker / jq / python3 / tar / gzip / curl / openssl)
+# 2. Выбор контейнеров (одиночные / группы docker compose)
+# 3. Упаковка: образы, тома, bind-монтирования, Compose (если доступен)
+# 4. Генерация manifest.json и restore.sh
+# 5. Шифрует пакет, сохраняет путь к архиву и .meta с ключами; HTTP-раздача — отдельный пункт меню
 #
-# 源码：本文件由 build.sh 从 src/ 目录合并生成，修改请改 src/ 下的源码后重新运行 ./build.sh。
+# Исходники: файл собирается ./build.sh из src/; правьте модули в src/, затем пересоберите.
 #
-# 环境变量：
-# PORT=8080             默认 HTTP 端口（会询问你要不要改；被占用则向后尝试）
-# ADVERTISE_HOST=IP     下载链接里使用的域名/IP（默认自动探测）
-# RESTORE_KEEP=1        恢复后保留下载包与解压目录
-# RESTORE_CLEAN_ALL=1   恢复失败也强制清理文件
-# RESTORE_BASE=/path    新服务器恢复目录
-# RESTORE_ROLLBACK_BASE=/path 失败回滚后需保留的 Compose 配置目录（默认 ~/.docker_migrate_rollback）
-# DOCKER_MIGRATE_SNAPSHOT=auto|always|never 容器可写层快照策略（默认仅在有改动时快照）
+# Переменные окружения:
+# PORT=8080             порт HTTP-раздачи (при занятости ищется следующий)
+# ADVERTISE_HOST=IP     хост/IP в ссылке скачивания (иначе автоопределение)
+# RESTORE_KEEP=1        после восстановления сохранить скачанные файлы
+# RESTORE_CLEAN_ALL=1   при ошибке восстановления всё равно удалить файлы
+# RESTORE_BASE=/path    каталог восстановления на новом сервере
+# RESTORE_ROLLBACK_BASE=/path каталог материалов отката (по умолчанию ~/.docker_migrate_rollback)
+# DOCKER_MIGRATE_SNAPSHOT=auto|always|never политика снимка RW-слоя контейнера
+# DOCKER_MIGRATE_STATE_DIR=/path каталог состояния (last_package, serve.state), по умолчанию ~/.docker_migrate
 #
-# 参数：
-# --no-stop             不停机备份（可能不一致，数据库慎用）
-# --include=name1,name2 按容器名称精确匹配，只迁移指定容器（不使用分组菜单）
+# Параметры:
+# --no-stop             бэкап без остановки (риск рассинхрона, осторожно с БД)
+# --include=name1,name2 только указанные контейнеры
+# --serve / --serve-stop отдельно запустить/остановить раздачу
+# --restore-offline=PATH офлайн-восстановление из .enc/.meta
 
-# bash 版本检测：需要 4.0+（关联数组 / mapfile）
 if [[ -z "${BASH_VERSINFO[0]:-}" ]] || ((BASH_VERSINFO[0] < 4)); then
-  echo "[ERR] 本脚本需要 bash >= 4.0，当前版本：${BASH_VERSION:-unknown}" >&2
-  echo "[ERR] macOS 用户请用 Homebrew bash: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh" >&2
+  echo "[ERR] Нужен bash >= 4.0, сейчас: ${BASH_VERSION:-unknown}" >&2
+  echo "[ERR] На macOS: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh" >&2
   exit 1
 fi
 
 set -euo pipefail
 umask 077
 
-SCRIPT_VERSION="2.5.1"
+SCRIPT_VERSION="2.6.0"
 BUNDLE_ENCRYPTION_SCHEME="aes-256-ctr-hmac-sha256-v1"
 declare -a IDS=()
 declare -a RUNS=()
@@ -44,13 +46,13 @@ declare -a STOPPED_ON_BACKUP=()
 declare -a BACKUP_FAILURES=()
 declare -a TEMP_IMAGES=()
 
-# 彩色输出：主脚本与生成的恢复脚本共用。
+# цветной вывод：общий для главного скрипта и сгенерированного restore。
 BLUE() { echo -e "\033[1;34m$*\033[0m"; }
 YEL() { echo -e "\033[1;33m$*\033[0m"; }
 RED() { echo -e "\033[1;31m$*\033[0m"; }
 OK() { echo -e "\033[1;32m$*\033[0m"; }
 
-# 通用工具：主脚本与生成的恢复脚本共用。
+# универсальные утилиты：общий для главного скрипта и сгенерированного restore。
 
 run_with_timeout() {
   local seconds="$1"
@@ -77,18 +79,18 @@ sha256_file() {
   fi
 }
 
-# 运行日志：主脚本与生成的恢复脚本共用。
+# журнал выполнения：общий для главного скрипта и сгенерированного restore。
 #
-# 屏幕只显示阶段、进度、警告和最终结果；每一步的细节、执行的命令及其完整
-# 输出都写进日志文件。成功后日志自动删除，失败时保留并在结果中给出路径，
-# 方便用户反馈。子脚本（restore.sh、单容器恢复脚本）通过环境变量沿用父进程
-# 的日志文件，由创建日志的进程负责收尾。
+# на экране показываются только этапы、прогресс、предупреждения и итоговый результат；детали каждого шага、Выполняемая команда и её полный
+# Весь вывод пишется в лог-файл。После успеха лог удаляется автоматически，При сбое сохранить и указать путь в результате，
+# удобно для обратной связи пользователя。дочерний скрипт（restore.sh、скрипт восстановления одного контейнера）Наследовать от родителя через переменные окружения
+# файл журнала，Завершение — у процесса, создавшего лог。
 #
-# DOCKER_MIGRATE_VERBOSE=1（或 --verbose）时，细节同时显示在屏幕上。
-# DOCKER_MIGRATE_LOG_DIR 可指定日志目录，默认 ~/docker_migrate_logs。
+# DOCKER_MIGRATE_VERBOSE=1（ или  --verbose） время ，Детали одновременно выводятся на экран。
+# DOCKER_MIGRATE_LOG_DIR можно указать каталог журнала，по умолчанию ~/docker_migrate_logs。
 
-# 写入日志前隐藏敏感信息：迁移链接中的密钥，以及 -e/--env 传入或形如
-# *PASSWORD=*、*TOKEN=* 的环境变量值（容器配置里常有数据库密码）。
+# Скрыть чувствительные данные перед записью в лог：Ключ в ссылке миграции，а также -e/--env переданный или вида
+# *PASSWORD=*、*TOKEN=* значения переменных окружения（В конфиге контейнера часто пароль БД）。
 log_redact() {
   sed -E \
     -e 's/((secret|iv|mac)=)[0-9A-Fa-f]+/\1***/g' \
@@ -101,13 +103,13 @@ log_timestamp() {
   date '+%H:%M:%S'
 }
 
-# 追加一行到日志（不显示在屏幕上）。
+# добавить строку в журнал（не показывать на экране）。
 log_line() {
   [[ -n "${DM_LOG_FILE:-}" ]] || return 0
   printf '[%s] %s\n' "$(log_timestamp)" "$*" | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 细节信息：总是写入日志，--verbose 时也显示在屏幕上。
+# детальная информация：всегда писать в журнал，--verbose Также показывать на экране。
 detail() {
   log_line "$*"
   if [[ "${DOCKER_MIGRATE_VERBOSE:-0}" == "1" ]]; then
@@ -116,8 +118,8 @@ detail() {
   fi
 }
 
-# 运行命令，把标准输出与错误输出都记进日志而不是丢弃；没有日志时保持静默。
-# 命令失败时记录退出码，失败原因因此有据可查。
+# выполнение команды，Записывать stdout и stderr в лог, а не отбрасывать；Без лога — тишина。
+# При сбое команды записать код выхода，Причина сбоя таким образом задокументирована。
 dm_quiet() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -126,11 +128,11 @@ dm_quiet() {
   fi
   log_line "\$ $*"
   "$@" >>"$DM_LOG_FILE" 2>&1 || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 只把错误输出记进日志，标准输出照常返回给调用方（用于需要捕获输出的命令）。
+# В лог записывать только stderr，stdout возвращается вызывающей стороне как обычно（Для команд, где нужно перехватить вывод）。
 dm_logged() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -139,35 +141,35 @@ dm_logged() {
   fi
   log_line "\$ $*"
   "$@" 2>>"$DM_LOG_FILE" || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 日志开头的环境信息：反馈问题时最常需要的版本与资源情况。
+# Сведения об окружении в начале лога：Версия и ресурсы, чаще всего нужные при обращении в поддержку。
 log_environment() {
   local kind="$1"
   shift
   printf '===== Docker Migrate %s · %s · %s =====\n' "${SCRIPT_VERSION:-unknown}" "$kind" "$(date '+%Y-%m-%d %H:%M:%S %z')"
-  printf '参数：%s\n' "$*"
-  printf '系统：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
+  printf 'параметр：%s\n' "$*"
+  printf 'система：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
   if [[ -r /etc/os-release ]]; then
-    printf '发行版：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
+    printf 'дистрибутив：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
   fi
   printf 'bash：%s\n' "${BASH_VERSION:-unknown}"
-  printf '用户：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
+  printf 'пользователь：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
   printf 'Docker：%s\n' "$(docker version --format 'client {{.Client.Version}} / server {{.Server.Version}}' 2>&1 | head -n1)"
-  printf 'Docker 存储：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
-  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo '未安装'; } | head -n1)"
-  printf '工具：jq %s · python3 %s · openssl %s\n' \
-    "$(jq --version 2>/dev/null || echo '未安装')" \
+  printf 'Docker хранилище：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
+  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo 'не установлено'; } | head -n1)"
+  printf 'утилита：jq %s · python3 %s · openssl %s\n' \
+    "$(jq --version 2>/dev/null || echo 'не установлено')" \
     "$(python3 --version 2>/dev/null | awk '{print $2}' || true)" \
     "$(openssl version 2>/dev/null | awk '{print $2}' || true)"
-  printf '磁盘：\n'
+  printf 'диск：\n'
   df -h "$PWD" "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /)" 2>/dev/null | sed 's/^/  /' || true
   printf '%s\n' '=================================================='
 }
 
-# 创建日志文件；子进程已从父进程继承日志时直接沿用。
+# создать файл журнала；Если дочерний процесс унаследовал лог от родителя — использовать его。
 log_init() {
   local kind="$1" dir
   shift
@@ -196,11 +198,11 @@ log_init() {
   log_environment "$kind" "$@" 2>&1 | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 创建日志的进程在结束时调用：成功则删除日志及附属文件，失败则保留。
+# Процесс, создавший лог, вызывает при завершении：При успехе удалить лог и связанные файлы，при сбое сохранить。
 log_finish() {
   local success="$1"
   [[ -n "${DM_LOG_FILE:-}" && "${DM_LOG_OWNER:-}" == "$$" ]] || return 0
-  # DOCKER_MIGRATE_KEEP_LOG=1 时成功也保留日志，便于排查或测试。
+  # DOCKER_MIGRATE_KEEP_LOG=1 При успехе лог тоже сохранять，удобно для отладки и тестирования。
   [[ "${DOCKER_MIGRATE_KEEP_LOG:-0}" != "1" ]] || success=0
   if [[ "$success" == "1" ]]; then
     rm -f "$DM_LOG_FILE" "${DM_REASON_FILE:-}" "${DM_WARN_FILE:-}" "${DM_TIMING_FILE:-}" 2>/dev/null || true
@@ -210,27 +212,27 @@ log_finish() {
   fi
 }
 
-# 记录本次失败的原因与建议；只保留第一条，它通常就是根因。
+# Записать причину сбоя и рекомендации；сохранять только первую，обычно это и есть корневая причина。
 fail_reason() {
   local reason="$1" hint="${2:-}"
-  log_line "失败原因：${reason}${hint:+（建议：${hint}）}"
+  log_line "причина сбоя：${reason}${hint:+（совет：${hint}）}"
   [[ -n "${DM_REASON_FILE:-}" ]] || return 0
   if [[ ! -s "$DM_REASON_FILE" ]]; then
     printf '%s\t%s\n' "$reason" "$hint" >"$DM_REASON_FILE" 2>/dev/null || true
   fi
 }
 
-# 读取已记录的失败原因，输出“原因<TAB>建议”。
+# Прочитать зафиксированную причину сбоя，вывод“причина<TAB>совет”。
 fail_reason_read() {
   [[ -n "${DM_REASON_FILE:-}" && -s "$DM_REASON_FILE" ]] || return 1
   head -n1 "$DM_REASON_FILE"
 }
 
-# 屏幕输出：分阶段显示整体进度。主脚本与生成的恢复脚本共用。
+# вывод на экран：Поэтапный показ общего прогресса。общий для главного скрипта и сгенерированного restore。
 #
-# 每个阶段在屏幕上只占一行：进行中时由进度显示原地刷新这一行，完成后
-# 替换为“✓ 结果 · 耗时”。警告单独占一行并汇总到最终结果；细节只写日志。
-# 阶段信息通过环境变量传给子脚本，让它们的进度行带上同一个阶段前缀。
+# Каждый этап — одна строка на экране：Во время работы прогресс обновляет эту строку на месте，после завершения
+# заменить на“✓ результат · длительность”。Предупреждения отдельной строкой и в итоговом результате；детали только в журнал。
+# Информация этапа передаётся дочерним скриптам через переменные окружения，Чтобы строки прогресса имели общий префикс этапа。
 
 screen_is_tty() {
   [[ -t 2 ]]
@@ -251,17 +253,17 @@ screen_color() {
   fi
 }
 
-# 当前阶段的前缀，例如“[5/7] 保存镜像”；不在任何阶段内时为空。
+# префикс текущего этапа，например“[5/7] сохранение образов”；Пусто, если не внутри какого-либо этапа。
 stage_prefix() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   printf '[%s/%s] %s' "${DM_STAGE_NUM:-?}" "${DM_STAGE_TOTAL:-?}" "$DM_STAGE_TITLE"
 }
 
-# 进度行开头：阶段前缀加上正在处理的对象。
+# начало строки прогресса：Префикс этапа плюс обрабатываемый объект。
 stage_label() {
   local label="${1:-}" prefix
   prefix="$(stage_prefix)"
-  # 子步骤与阶段同名时不重复显示。
+  # Если подшаг совпадает с этапом — не дублировать название。
   [[ "$label" != "${DM_STAGE_TITLE:-}" ]] || label=""
   if [[ -n "$prefix" && -n "$label" ]]; then
     printf '%s · %s' "$prefix" "$label"
@@ -284,7 +286,7 @@ stage_begin() {
   fi
 }
 
-# 阶段内需要提问或列出菜单时，先把阶段标题固定成一整行。
+# Внутри этапа — вопросы или меню，Сначала зафиксировать заголовок этапа целиком в строке。
 stage_hold() {
   screen_is_tty || return 0
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
@@ -302,7 +304,7 @@ stage_end() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "完成：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
+  log_line "готово：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
   screen_clear_line
   printf '%s %s %s%s\n' "$(stage_prefix)" "$(screen_color '1;32' '✓')" \
     "${summary:+${summary} · }" "$(format_elapsed "$elapsed")" >&2
@@ -315,7 +317,7 @@ stage_fail() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "失败：$(stage_prefix)"
+  log_line "сбой：$(stage_prefix)"
   screen_clear_line
   printf '%s %s\n' "$(stage_prefix)" "$(screen_color '1;31' '✗')" >&2
   DM_FAILED_STAGE="$(stage_prefix)"
@@ -324,9 +326,9 @@ stage_fail() {
   export DM_STAGE_TITLE
 }
 
-# 警告：屏幕上单独一行，写入日志，并在最终结果中汇总。
+# предупреждение：отдельная строка на экране，запись в журнал，И сводка в итоговом результате。
 warn_user() {
-  log_line "警告：$*"
+  log_line "предупреждение：$*"
   screen_clear_line
   printf '    %s %s\n' "$(screen_color '1;33' '!')" "$*" >&2
   if [[ -n "${DM_WARN_FILE:-}" ]]; then
@@ -334,18 +336,18 @@ warn_user() {
   fi
 }
 
-# 错误：写入日志并记录为失败原因；屏幕上的完整说明由最终结果统一给出。
+# ошибка：Записать в лог и зафиксировать как причину сбоя；Полный текст на экране даёт итоговый результат。
 error_user() {
   local reason="$1" hint="${2:-}"
   fail_reason "$reason" "$hint"
   if [[ "${DM_SUMMARY_ARMED:-0}" != "1" ]]; then
     screen_clear_line
     printf '%s %s\n' "$(screen_color '1;31' '✗')" "$reason" >&2
-    [[ -z "$hint" ]] || printf '  建议：%s\n' "$hint" >&2
+    [[ -z "$hint" ]] || printf '  совет：%s\n' "$hint" >&2
   fi
 }
 
-# 最终结果中的“阶段耗时”与“警告”部分。
+# в итоговом результате“время этапов” и “предупреждение”часть。
 print_stage_timings() {
   local title seconds line=""
   [[ -n "${DM_TIMING_FILE:-}" && -s "$DM_TIMING_FILE" ]] || return 0
@@ -353,93 +355,91 @@ print_stage_timings() {
     [[ -n "$title" ]] || continue
     line+="${line:+ · }${title} $(format_elapsed "$seconds")"
   done <"$DM_TIMING_FILE"
-  [[ -z "$line" ]] || printf '阶段耗时：%s\n' "$line"
+  [[ -z "$line" ]] || printf 'время этапов：%s\n' "$line"
 }
 
 print_warning_summary() {
   local warning count
   [[ -n "${DM_WARN_FILE:-}" && -s "$DM_WARN_FILE" ]] || return 0
   count="$(awk 'NF' "$DM_WARN_FILE" | wc -l | tr -d ' ')"
-  printf '警告：%s 条\n' "$count"
+  printf 'предупреждение：%s шт.\n' "$count"
   while IFS= read -r warning; do
     [[ -n "$warning" ]] || continue
     printf '  · %s\n' "$warning"
   done < <(awk 'NF && !seen[$0]++' "$DM_WARN_FILE" | head -n 10)
 }
 
-# 失败时的说明：原因、建议、日志位置与最近的日志内容。
+# пояснение при сбое：причина、совет、Расположение лога и последнее содержимое。
 print_failure_details() {
   local reason hint row
   if row="$(fail_reason_read)"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    [[ -z "$reason" ]] || printf '原因：%s\n' "$reason"
-    [[ -z "$hint" ]] || printf '建议：%s\n' "$hint"
+    [[ -z "$reason" ]] || printf 'причина：%s\n' "$reason"
+    [[ -z "$hint" ]] || printf 'совет：%s\n' "$hint"
   fi
   if [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]]; then
-    printf '日志：%s\n' "$DM_LOG_FILE"
-    printf '      反馈问题时请附上这个文件（密钥与密码已自动隐藏），或运行 --diagnose 生成诊断包。\n'
-    printf '最近日志：\n'
+    printf 'журнал：%s\n' "$DM_LOG_FILE"
+    printf '      при обращении в поддержку приложите этот файл（ключи и пароли скрыты），или выполнить --diagnose создать диагностический пакет。\n'
+    printf 'последние записи журнала：\n'
     tail -n 15 "$DM_LOG_FILE" | sed 's/^/  /'
   fi
 }
 
-# 常见错误识别：把 Docker、curl 等工具的英文报错翻译成“原因 + 建议”。
-# 主脚本与生成的恢复脚本共用。
+# Разбор типичных ошибок Docker/curl → «причина + рекомендация».
 
-# 根据错误文本输出“原因<TAB>建议”；无法识别时返回 1。
 explain_error() {
   local text="$1" port
   shopt -s nocasematch
   case "$text" in
     *"port is already allocated"* | *"address already in use"* | *"failed to bind host port"* | *"Bind for "*" failed"*)
       port="$(grep -oE '(Bind for [^ ]*:|host port |0\.0\.0\.0:|\]:)[0-9]+' <<<"$text" | grep -oE '[0-9]+$' | head -n1 || true)"
-      printf '宿主机端口%s已被其他程序占用\t执行 ss -lntp%s 查看占用的进程，停止它或修改端口后重试\n' \
+      printf 'порт хоста%s уже занят другим процессом\tвыполните ss -lntp%s и остановите процесс или смените порт\n' \
         "${port:+ ${port} }" "${port:+ | grep \":${port} \"}"
       ;;
     *"no space left on device"*)
-      printf '磁盘空间不足\t执行 df -h 查看剩余空间，清理后重试（docker system prune 可以清理无用的镜像和容器）\n'
+      printf 'недостаточно места на диске\tсмотрите df -h; при необходимости docker system prune\n'
       ;;
     *"permission denied while trying to connect to the docker"*)
-      printf '当前用户没有访问 Docker 的权限\t请用 root 运行，或用 sudo 运行脚本\n'
+      printf 'нет доступа к Docker от текущего пользователя\tзапустите от root или через sudo\n'
       ;;
     *"cannot connect to the docker daemon"* | *"is the docker daemon running"*)
-      printf 'Docker 服务没有运行\t执行 systemctl start docker 启动 Docker 后重试\n'
+      printf 'служба Docker не запущена\tвыполните systemctl start docker и повторите\n'
       ;;
     *"exec format error"* | *"does not match the detected host platform"* | *"no matching manifest for"*)
-      printf '镜像的 CPU 架构与本机不一致\t请在相同 CPU 架构（如都是 x86_64 或都是 arm64）的服务器之间迁移\n'
+      printf 'архитектура CPU образа не совпадает с этой машиной\tмигрируйте между серверами с одной архитектурой (x86_64 или arm64)\n'
       ;;
     *"pull access denied"* | *"repository does not exist"* | *"manifest unknown"* | *"not found: manifest"*)
-      printf '镜像仓库中找不到该镜像，或需要登录才能拉取\t检查镜像名；私有镜像请先执行 docker login\n'
+      printf 'образ не найден в реестре или нужна авторизация\tпроверьте имя образа; для частных — docker login\n'
       ;;
     *"tls handshake timeout"* | *"i/o timeout"* | *"client.timeout exceeded"* | *"request canceled while waiting"*)
-      printf '连接镜像仓库超时\t检查服务器网络，或为 Docker 配置可用的镜像加速地址后重试\n'
+      printf 'таймаут соединения с реестром образов\tпроверьте сеть или зеркала Docker\n'
       ;;
     *"is already in use by container"*)
-      printf '容器名称已被其他容器占用\t删除或重命名同名容器，或设置 RESTORE_EXISTING=replace\n'
+      printf 'имя контейнера уже занято\tудалите/переименуйте или задайте RESTORE_EXISTING=replace\n'
       ;;
     *"bind source path does not exist"* | *"invalid mount config"*)
-      printf '挂载的宿主机路径不存在\t确认该路径在本机存在后重试\n'
+      printf 'путь bind-монтирования на хосте не существует\tсоздайте путь и повторите\n'
       ;;
     *"could not resolve host"*)
-      printf '无法解析链接中的主机名\t检查链接是否完整、DNS 是否可用\n'
+      printf 'не удалось разрешить имя хоста в ссылке\tпроверьте полноту ссылки и DNS\n'
       ;;
     *"failed to connect"* | *"connection refused"* | *"couldn't connect to server"*)
-      printf '无法连接旧服务器的下载服务\t确认旧服务器上的脚本仍在运行，并检查旧服务器防火墙和云厂商安全组是否放行了下载端口\n'
+      printf 'нет соединения с сервером раздачи на исходном хосте\tубедитесь, что раздача запущена и порт открыт в firewall/security group\n'
       ;;
     *"unhealthy"* | *"did not become healthy"* | *"healthcheck timed out"*)
-      printf '容器启动后健康检查没有通过\t执行 docker logs <容器名> 查看应用日志；启动较慢的服务可以调大 RESTORE_HEALTH_TIMEOUT\n'
+      printf 'контейнер не прошёл healthcheck после запуска\tсмотрите docker logs <имя>; для медленных служб увеличьте RESTORE_HEALTH_TIMEOUT\n'
       ;;
     *"timed out"* | *"connection reset"*)
-      printf '与旧服务器的连接超时或中断\t检查两台服务器之间的网络，以及旧服务器防火墙和安全组设置，然后重试\n'
+      printf 'таймаут или обрыв связи с исходным сервером\tпроверьте сеть и firewall/security group, затем повторите\n'
       ;;
     *"returned error: 404"* | *"404 not found"*)
-      printf '下载地址不存在\t旧服务器可能已经结束传输，或链接没有完整复制；请在旧服务器重新运行备份\n'
+      printf 'адрес скачивания не найден\tраздача могла быть остановлена или ссылка скопирована неполностью; перезапустите раздачу\n'
       ;;
     *"did not remain running"*)
-      printf '容器启动后立即退出\t执行 docker logs <容器名> 查看应用日志\n'
+      printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf '权限不足\t请用 root 或 sudo 运行脚本\n'
+      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
       ;;
     *)
       shopt -u nocasematch
@@ -449,27 +449,25 @@ explain_error() {
   shopt -u nocasematch
 }
 
-# 记录失败原因：能识别的报错给出具体原因和建议，否则使用调用方给出的描述。
 fail_with_output() {
   local fallback="$1" output="${2:-}" row reason hint
   if [[ -n "$output" ]] && row="$(explain_error "$output")"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    error_user "${fallback}：${reason}" "$hint"
+    error_user "${fallback}: ${reason}" "$hint"
   else
-    error_user "$fallback" "${3:-查看下方日志中的最后几行了解详情}"
+    error_user "$fallback" "${3:-смотрите последние строки журнала ниже}"
   fi
 }
 
-# 日志末尾的报错文本，用于在命令失败后识别原因。
 log_tail_text() {
   [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]] || return 0
   tail -n "${1:-30}" "$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 终端输出：颜色、耗时、结果摘要与帮助信息。
+# Вывод в терминал: цвета, итоги, справка.
 
 result_rule() {
-  printf '%s\n' '━━━━━━━━━━ Docker 迁移结果 ━━━━━━━━━━'
+  printf '%s\n' '━━━━━━━━━━ Результат миграции Docker ━━━━━━━━━━'
 }
 
 result_end_rule() {
@@ -484,51 +482,51 @@ print_restore_result_summary() {
   result_rule
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 恢复成功\n'
+      printf 'Результат: ✅ восстановление успешно\n'
       [[ -z "$container_line" ]] || printf '%s\n' "$container_line"
       [[ -z "$data_line" ]] || printf '%s\n' "$data_line"
-      printf '验证：完整性校验、服务启动与健康检查均已通过\n'
+      printf 'Проверки: целостность, запуск служб и healthcheck пройдены\n'
       print_stage_timings
       print_warning_summary
       ;;
     FAILED_ROLLED_BACK)
-      printf '结果：❌ 恢复失败，已安全回滚\n'
-      printf '失败阶段：%s\n' "${stage:-未知阶段}"
-      printf '新服务器：原来的服务和数据已还原\n'
+      printf 'Результат: ❌ восстановление не удалось, выполнен безопасный откат\n'
+      printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
+      printf 'Новый сервер: прежние службы и данные восстановлены\n'
       ;;
     INTERRUPTED_ROLLED_BACK)
-      printf '结果：⚠️ 恢复已中断，已安全回滚\n'
-      printf '中断阶段：%s\n' "${stage:-未知阶段}"
-      printf '新服务器：原来的服务和数据已还原\n'
+      printf 'Результат: ⚠️ восстановление прервано, выполнен безопасный откат\n'
+      printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
+      printf 'Новый сервер: прежние службы и данные восстановлены\n'
       ;;
     FAILED_ROLLBACK_INCOMPLETE | INTERRUPTED_ROLLBACK_INCOMPLETE)
       if [[ "$status" == INTERRUPTED_* ]]; then
-        printf '结果：⚠️ 恢复已中断，自动回滚未完全成功\n'
-        printf '中断阶段：%s\n' "${stage:-未知阶段}"
+        printf 'Результат: ⚠️ восстановление прервано, автооткат завершён не полностью\n'
+        printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
       else
-        printf '结果：⚠️ 恢复失败，自动回滚未完全成功\n'
-        printf '失败阶段：%s\n' "${stage:-未知阶段}"
+        printf 'Результат: ⚠️ восстановление не удалось, автооткат завершён не полностью\n'
+        printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
       fi
-      printf '重要：请勿直接启动相关容器，请根据保留的回滚资料人工处理\n'
-      [[ -z "$rollback_dir" ]] || printf '回滚资料：%s\n' "$rollback_dir"
+      printf 'Важно: не запускайте связанные контейнеры — разберите по сохранённым материалам отката\n'
+      [[ -z "$rollback_dir" ]] || printf 'Материалы отката: %s\n' "$rollback_dir"
       ;;
     FAILED_POST_COMMIT)
-      printf '结果：⚠️ 服务与数据已恢复，但提交后的清理未完成\n'
-      printf '失败阶段：%s\n' "${stage:-提交清理}"
-      [[ -z "$rollback_dir" ]] || printf '待清理资料：%s\n' "$rollback_dir"
+      printf 'Результат: ⚠️ службы и данные восстановлены, но финальная очистка не завершена\n'
+      printf 'Этап ошибки: %s\n' "${stage:-финальная очистка}"
+      [[ -z "$rollback_dir" ]] || printf 'Осталось очистить: %s\n' "$rollback_dir"
       ;;
     INTERRUPTED)
-      printf '结果：⚠️ 恢复已中断\n'
-      printf '中断阶段：%s\n' "${stage:-未知阶段}"
+      printf 'Результат: ⚠️ восстановление прервано\n'
+      printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
       ;;
     *)
-      printf '结果：❌ 恢复失败\n'
-      printf '失败阶段：%s\n' "${stage:-未知阶段}"
+      printf 'Результат: ❌ восстановление не удалось\n'
+      printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
       ;;
   esac
-  [[ -z "$cleanup_line" ]] || printf '清理：%s\n' "$cleanup_line"
-  [[ -z "$diagnostic_dir" ]] || printf '诊断目录：%s\n' "$diagnostic_dir"
-  [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+  [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+  [[ -z "$diagnostic_dir" ]] || printf 'Каталог диагностики: %s\n' "$diagnostic_dir"
+  [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
   print_decision_summary "${DM_RESTORE_DECISIONS:-}"
   if [[ "$status" != "SUCCESS" ]]; then
     print_warning_summary
@@ -545,55 +543,63 @@ print_source_result_summary() {
   result_rule
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 源端任务已安全结束\n'
-      [[ -z "$source_line" ]] || printf '源容器：%s\n' "$source_line"
-      [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+      printf 'Результат: ✅ задача на исходном сервере завершена безопасно\n'
+      [[ -z "$package_line" ]] || printf 'Пакет: %s\n' "$package_line"
+      [[ -z "$source_line" ]] || printf 'Исходные контейнеры: %s\n' "$source_line"
+      [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+      [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
       print_stage_timings
       print_warning_summary
       result_end_rule
       return 0
       ;;
-    INTERRUPTED) printf '结果：⚠️ 源端任务已中断，清理流程已执行\n' ;;
-    *) printf '结果：❌ 源端任务失败，清理流程已执行\n' ;;
+    INTERRUPTED) printf 'Результат: ⚠️ задача на исходном сервере прервана, очистка выполнена\n' ;;
+    *) printf 'Результат: ❌ задача на исходном сервере не удалась, очистка выполнена\n' ;;
   esac
-  [[ -z "$package_line" ]] || printf '迁移包：%s\n' "$package_line"
-  [[ -z "$http_line" ]] || printf 'HTTP 服务：%s\n' "$http_line"
-  [[ -z "$source_line" ]] || printf '源容器：%s\n' "$source_line"
-  [[ -z "$cleanup_line" ]] || printf '清理：%s\n' "$cleanup_line"
-  [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+  [[ -z "$package_line" ]] || printf 'Пакет: %s\n' "$package_line"
+  [[ -z "$http_line" ]] || printf 'HTTP-раздача: %s\n' "$http_line"
+  [[ -z "$source_line" ]] || printf 'Исходные контейнеры: %s\n' "$source_line"
+  [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+  [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
   print_warning_summary
   print_failure_details
   result_end_rule
 }
 
-# 下载失败最常见的原因是端口没放行。只给出提示与命令，不擅自修改防火墙。
 print_firewall_hint() {
   local port="$1"
   [[ "$port" =~ ^[0-9]+$ ]] || return 0
-  printf '新服务器下载失败时，请确认旧服务器防火墙和云厂商安全组已放行 TCP %s 端口' "$port"
+  printf 'Если скачивание с нового сервера не удаётся, откройте TCP %s на исходном (firewall / security group)' "$port"
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    printf '（检测到 ufw：ufw allow %s/tcp）' "$port"
+    printf ' (обнаружен ufw: ufw allow %s/tcp)' "$port"
   elif command -v firewall-cmd >/dev/null 2>&1 &&
     [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
-    printf '（检测到 firewalld：firewall-cmd --add-port=%s/tcp）' "$port"
+    printf ' (обнаружен firewalld: firewall-cmd --add-port=%s/tcp)' "$port"
   fi
-  printf '。\n'
+  printf '.\n'
 }
 
 print_transfer_instructions() {
-  local url="$1" mode="${2:-interactive}" source_pid="${3:-}" port
+  local url="$1" mode="${2:-daemon}" source_pid="${3:-}" port
   port="${url#*://}"
   port="${port%%/*}"
   port="${port##*:}"
-  printf '\n%s\n' '━━━━━━━━━━ 迁移包已就绪 ━━━━━━━━━━'
-  printf '下载链接（请完整复制）：\n%s\n\n' "$url"
-  printf '使用方法：在新服务器运行同一脚本 → 选择「2) 下载备份并恢复」→ 粘贴上面的完整链接。\n'
+  printf '\n%s\n' '━━━━━━━━━━ Раздача пакета активна ━━━━━━━━━━'
+  printf 'Ссылка для скачивания (скопируйте целиком):\n%s\n\n' "$url"
+  printf 'На новом сервере: тот же скрипт → «Восстановление через сеть» → вставьте ссылку.\n'
   print_firewall_hint "$port"
-  if [[ "$mode" == "interactive" ]]; then
-    printf '新服务器恢复成功后，回到这个窗口按回车，停止传输并清理临时文件。\n'
-  else
-    printf '传输服务会一直运行；新服务器恢复完成后执行：kill -TERM %s\n' "$source_pid"
-  fi
+  case "$mode" in
+    interactive)
+      printf 'После успешного восстановления нажмите Enter в этом окне, чтобы остановить раздачу.\n'
+      ;;
+    daemon)
+      printf 'Сервер раздачи работает в фоне (PID %s).\n' "${source_pid:-?}"
+      printf 'Остановка: тот же скрипт → «Остановить сервер раздачи» (или --serve-stop).\n'
+      ;;
+    *)
+      printf 'Раздача работает, пока жив процесс %s; остановка: --serve-stop.\n' "${source_pid:-?}"
+      ;;
+  esac
   printf '%s\n' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
 }
 
@@ -607,7 +613,8 @@ show_banner() {
  |____/ \___/ \___|_|\_\___|_|    |_|  |_|_|\__, |_|  \__,_|\__\___|
                                             |___/
  ---------------------------------------------------------------
-      🐳 一键备份 · 安全传输 · 完整恢复 | Docker 容器迁移工具
+   Резервная копия · безопасная передача · полное восстановление
+                    Миграция Docker-контейнеров
  ---------------------------------------------------------------
 BANNER
   echo -e "\033[0m"
@@ -615,38 +622,45 @@ BANNER
 
 show_help() {
   cat <<'HLP'
-用法:
+Использование:
   bash docker_migrate_perfect.sh [--backup] [--no-stop] [--include=name1,name2] [--verbose]
+  bash docker_migrate_perfect.sh --serve [путь_к_.enc|.meta]
+  bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
+  bash docker_migrate_perfect.sh --restore-offline[=PATH] [--verbose]
   bash docker_migrate_perfect.sh --diagnose
 
-  --verbose                 在屏幕上显示每一步的细节（默认只写进日志）
-  --diagnose                收集系统、Docker 与最近日志，生成可附到 issue 的诊断文件
-  --check=URL               只做迁移前预检（端口、磁盘、CPU 类型等），不下载也不修改任何东西
+  --verbose                 подробный вывод на экран (иначе детали только в журнале)
+  --backup                  создать зашифрованный пакет (без автозапуска HTTP)
+  --serve / --serve-start   запустить сервер раздачи пакета
+  --serve-stop              остановить сервер раздачи
+  --restore[=URL]           восстановление через сеть по ссылке
+  --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
+  --diagnose                собрать диагностику для issue (секреты маскируются)
+  --check=URL               только префлайт, без скачивания и изменений
 
-环境变量:
-  PORT=8080                 HTTP 端口（被占用会自动递增）
-  ADVERTISE_HOST=IP         下载链接中使用的主机名/IP
-  RESTORE_EXISTING=replace  同名容器策略：replace、skip 或 fail
-  RESTORE_KEEP=1            恢复后保留文件
-  RESTORE_CLEAN_ALL=1       恢复失败也强制删除文件
-  RESTORE_BASE=/path        自定义恢复目录
+Переменные окружения:
+  PORT=8080                 порт HTTP (при занятости берётся следующий)
+  ADVERTISE_HOST=IP         хост/IP в ссылке скачивания
+  RESTORE_EXISTING=replace  политика одноимённых контейнеров: replace|skip|fail
+  RESTORE_KEEP=1            сохранить файлы после восстановления
+  RESTORE_CLEAN_ALL=1       удалять файлы даже при ошибке восстановления
+  RESTORE_BASE=/path        каталог восстановления
+  DOCKER_MIGRATE_STATE_DIR  каталог состояния (~/.docker_migrate): last_package, serve.state
   DOCKER_MIGRATE_SNAPSHOT=auto
-                            可写层快照：auto 仅在容器内有改动时快照（默认），
-                            always 总是快照，never 不迁移容器内未挂载的改动
-  STOP_SHARED_MOUNTS=1      非交互模式下允许临时停止共享挂载的其他容器
-  DOCKER_MIGRATE_LOG_DIR    日志目录（默认 ~/docker_migrate_logs）；成功后日志自动删除，
-                            失败时保留并在结果中给出路径
-  DOCKER_MIGRATE_KEEP_LOG=1 成功后也保留日志
-  RESTORE_AUTO_RESOLVE=1    非交互模式下，预检发现的问题自动采用推荐处理（如自动换端口）
-  RESTORE_SKIP_PREFLIGHT=1  跳过迁移前预检
+                            снимок RW-слоя: auto|always|never
+  STOP_SHARED_MOUNTS=1      в неинтерактиве разрешить кратко останавливать контейнеры с общим mount
+  DOCKER_MIGRATE_LOG_DIR    каталог журналов (по умолчанию ~/docker_migrate_logs)
+  DOCKER_MIGRATE_KEEP_LOG=1 сохранять журнал даже при успехе
+  RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
+  RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 
-宿主机系统路径（如 /etc/localtime、/proc、/sys、/dev）只在新服务器重建挂载，不迁移内容。
-不带参数运行时仍使用原有交互菜单。
+Системные пути хоста (/etc/localtime, /proc, /sys, /dev) пересоздаются как mount, содержимое не переносится.
+Без аргументов показывается интерактивное меню.
 HLP
 }
 
-# 系统工具：sudo、超时、包管理器、Docker 服务与磁盘空间。
+# системные утилиты：sudo、таймаут、менеджер пакетов、Docker служба и место на диске。
 
 asudo() {
   if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
@@ -698,16 +712,16 @@ pm_install() {
   esac
 }
 
-# 安装软件包：输出写入日志、屏幕只显示进度。需要输入 sudo 密码时改为
-# 前台运行，保证密码提示可见。
+# установить пакет ПО：вывод записывается в журнал、на экране только прогресс。требуется ввод sudo при пароле переключить на
+# запуск на переднем плане，Чтобы запрос пароля был виден。
 install_package() {
   local bin="$1" pkg="$2"
   if [[ ${EUID:-$(id -u)} -eq 0 ]] || sudo -n true 2>/dev/null; then
-    DM_PROGRESS_HINT="正在通过系统包管理器安装，网络较慢时可能需要几分钟" \
-      run_with_activity "安装 ${bin}" dm_quiet pm_install "$PKGMGR" "$pkg"
+    DM_PROGRESS_HINT="Установка через системный пакетный менеджер，при медленной сети может занять несколько минут" \
+      run_with_activity "установка ${bin}" dm_quiet pm_install "$PKGMGR" "$pkg"
   else
     stage_hold
-    printf '    需要安装 %s，请按提示输入 sudo 密码：\n' "$bin" >&2
+    printf '    нужно установить %s，введите по подсказке sudo пароль：\n' "$bin" >&2
     pm_install "$PKGMGR" "$pkg"
   fi
 }
@@ -717,7 +731,7 @@ need_bin() {
   command -v "$bin" >/dev/null 2>&1 && return 0
   if [[ "${PKGMGR:-none}" == "none" ]] || ! install_package "$bin" "$pkg" ||
     ! command -v "$bin" >/dev/null 2>&1; then
-    error_user "缺少命令 ${bin}，自动安装失败" "请手动安装 ${pkg} 后重试"
+    error_user "нет команды ${bin}，автоустановка не удалась" "установите вручную ${pkg} затем повторите"
     exit 1
   fi
 }
@@ -726,83 +740,83 @@ try_optional_bin() {
   local bin="$1" pkg="$2"
   command -v "$bin" >/dev/null 2>&1 && return 0
   [[ "${PKGMGR:-none}" != "none" ]] || return 0
-  install_package "$bin" "$pkg" || detail "可选依赖 ${bin} 安装失败，继续运行"
+  install_package "$bin" "$pkg" || detail "необязательная зависимость ${bin} установка не удалась，продолжить работу"
 }
 
 ensure_docker_running() {
   local info_error
   if ! command -v docker >/dev/null 2>&1; then
-    error_user "未检测到 Docker" "请先安装 Docker（https://docs.docker.com/engine/install/）再运行本脚本"
+    error_user "не обнаружено Docker" "сначала установите Docker（https://docs.docker.com/engine/install/）снова запустите этот скрипт"
     exit 1
   fi
 
   if info_error="$(docker info 2>&1 >/dev/null)"; then
     return 0
   fi
-  log_line "docker info 失败：${info_error}"
+  log_line "docker info сбой：${info_error}"
   if [[ "$info_error" == *"permission denied"* ]]; then
-    error_user "当前用户没有访问 Docker 的权限" "请用 root 运行，或用 sudo 运行脚本"
+    error_user "У текущего пользователя нет доступа Docker права доступа" "используйте root работа，или использовать sudo запуск скрипта"
     exit 1
   fi
 
-  detail "Docker 未运行，尝试启动 Docker 服务"
+  detail "Docker не запущено，попытка запуска Docker служба"
   if command -v systemctl >/dev/null 2>&1; then
-    run_with_activity "启动 Docker 服务" dm_quiet asudo systemctl enable --now docker || true
+    run_with_activity "запуск Docker служба" dm_quiet asudo systemctl enable --now docker || true
   fi
   if ! docker info >/dev/null 2>&1 && command -v service >/dev/null 2>&1; then
-    run_with_activity "启动 Docker 服务" dm_quiet asudo service docker start || true
+    run_with_activity "запуск Docker служба" dm_quiet asudo service docker start || true
   fi
   if ! docker info >/dev/null 2>&1; then
-    detail "尝试后台直接启动 dockerd"
+    detail "Попытка фонового прямого запуска dockerd"
     if command -v dockerd >/dev/null 2>&1; then
       asudo nohup dockerd >/var/log/dockerd.migrate.log 2>&1 &
       sleep 3
     fi
   fi
   if ! docker info >/dev/null 2>&1; then
-    error_user "Docker 服务无法启动" "执行 systemctl status docker 与 journalctl -u docker 查看原因"
+    error_user "Docker служба не запускается" "выполнение systemctl status docker  и  journalctl -u docker посмотреть причину"
     exit 1
   fi
 }
 
-# 目录所在文件系统的可用字节数；无法获取时输出空。
+# Свободные байты файловой системы каталога；При невозможности получить — пустой вывод。
 free_disk_bytes() {
   df -Pk "$1" 2>/dev/null | awk 'NR == 2 { printf "%.0f\n", $4 * 1024 }'
 }
 
-# 可用空间不足 need 字节时返回 1 并打印提示；无法判断时放行。
+# недостаточно свободного места need при байтах возвращать 1 и вывести подсказку；при невозможности определить — пропустить。
 ensure_free_space() {
   local dir="$1" need="$2" label="$3" free
   free="$(free_disk_bytes "$dir")"
   [[ "$free" =~ ^[0-9]+$ && "$need" =~ ^[0-9]+$ ]] || return 0
   ((free >= need)) && return 0
-  error_user "磁盘空间不足：${label}需要约 $(human "$need")，${dir} 所在磁盘只剩 $(human "$free")" \
-    "执行 df -h 查看并清理磁盘后重试"
+  error_user "недостаточно места на диске：${label}требуется примерно $(human "$need")，${dir} на диске осталось $(human "$free")" \
+    "выполнение df -h Освободите место на диске и повторите"
   return 1
 }
 
-# 进度显示与耗时格式化：主脚本与生成的恢复脚本共用。
+# Отображение прогресса и форматирование времени：общий для главного скрипта и сгенерированного restore。
 #
-# 耗时操作统一通过 run_with_progress 执行，后台 watcher 每秒（非终端每 10 秒）
-# 刷新一行：
-#   知道总量时：[5/7] 保存镜像 ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · 剩余约 20 秒
-#   不知道总量：[4/7] 停机并打包数据 · 卷 mysql_data ⠹ 已处理 1.2GB · 45MB/s · 1 分 3 秒
-#   没有字节数：[7/8] 启动服务 · nginx ⠹ 1 分 3 秒
-# 长时间没有进展时追加说明（DM_PROGRESS_HINT），让用户知道程序仍在运行、在等什么。
+# Длительные операции единообразно через run_with_progress выполнение，фон watcher в секунду（не в терминале каждый 10 с）
+# обновлять одну строку：
+#   когда известен общий объём：[5/7] сохранение образов ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · осталось около 20 с
+#   когда объём неизвестен：[4/7] остановка и упаковка данных · том mysql_data ⠹ обработано 1.2GB · 45MB/s · 1 мин 3 с
+#   нет числа байт：[7/8] запуск служб · nginx ⠹ 1 мин 3 с
+# При долгом простое — дополнительное пояснение（DM_PROGRESS_HINT），Показать, что программа ещё работает、чего ожидать。
 
 format_elapsed() {
   local seconds="${1:-0}"
   ((seconds < 0)) && seconds=0
   if ((seconds >= 3600)); then
-    printf '%d 小时 %d 分 %d 秒\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+    printf '%d ч %d мин %d с\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
   elif ((seconds >= 60)); then
-    printf '%d 分 %d 秒\n' "$((seconds / 60))" "$((seconds % 60))"
+    printf '%d мин %d с\n' "$((seconds / 60))" "$((seconds % 60))"
   else
-    printf '%d 秒\n' "$seconds"
+    printf '%d с\n' "$seconds"
   fi
 }
 
-# 1536 → 1.5KB；整数部分达到两位后不再保留小数。
+# 1536 → 1.5KB；После двух цифр в целой части дробную не показывать。
 human() {
   local b="${1:-0}"
   [[ "$b" =~ ^[0-9]+$ ]] || b=0
@@ -824,8 +838,8 @@ progress_file_size() {
   stat -c %s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0
 }
 
-# 当前已处理字节数。spec 为空时没有字节数；"count:路径" 读取计数文件
-# （由 progress_meter 写入）；其他情况视为正在增长的输出文件。
+# Текущее число обработанных байт。spec Если пусто — без счётчика байт；"count:путь" читать файл счётчика
+# （  progress_meter запись）；Иначе считать выходной файл растущим。
 progress_current() {
   local spec="${1:-}" value
   case "$spec" in
@@ -839,8 +853,8 @@ progress_current() {
   esac
 }
 
-# 总字节数。可以是数字，也可以是 "header:路径"：从 curl -D 写出的响应头中
-# 读取 Content-Length（下载开始前未知，开始后才能确定）。
+# общее число байт。может быть числом，может также быть "header:путь"： из  curl -D в записанных заголовках ответа
+# чтение Content-Length（неизвестно до начала скачивания，можно определить только после старта）。
 progress_total() {
   local spec="${1:-0}" value
   case "$spec" in
@@ -854,8 +868,8 @@ progress_total() {
   echo "$value"
 }
 
-# 在管道中计数：原样转发标准输入到标准输出，并把累计字节数写入计数文件。
-# 没有 python3 时退化为 cat（只是不显示字节数）。
+# подсчёт в конвейере：Пробросить stdin в stdout без изменений，И записать накопленные байты в файл счётчика。
+# нет python3 при этом деградирует до cat（Просто не показывать байты）。
 progress_meter() {
   local count_file="${1:-}"
   if [[ -z "$count_file" || "$count_file" == /dev/null ]] || ! command -v python3 >/dev/null 2>&1; then
@@ -895,9 +909,9 @@ progress_bar() {
   printf '%s%s' "${bar// /█}" "${empty// /░}"
 }
 
-# 生成一行进度文字（不含换行）。保持纯函数，便于单元测试。
-#   label current total elapsed [rate 字节/秒] [spinner] [hint]
-# 只在确实知道总量时显示百分比，避免用“假进度条”误导用户。
+# Сформировать строку прогресса（без переводов строк）。сохранять чистую функцию，удобно для модульных тестов。
+#   label current total elapsed [rate байт/с] [spinner] [hint]
+# Проценты только когда известен полный объём，избегать использования“ложный индикатор прогресса”вводит пользователя в заблуждение。
 progress_render() {
   local label="$1" current="${2:-0}" total="${3:-0}" elapsed="${4:-0}"
   local rate="${5:-0}" spinner="${6:-}" hint="${7:-}"
@@ -909,22 +923,22 @@ progress_render() {
   if ((total > 0)); then
     ((current <= total)) || current=$total
     percent=$((current * 100 / total))
-    # 总量是估算值时，在命令真正结束前不显示 100%。
+    # когда общий объём — оценка，Не показывать до реального завершения команды 100%。
     ((percent < 100)) || percent=99
     line="${label} $(progress_bar "$percent") ${percent}% · $(human "$current")/$(human "$total")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     if ((rate > 0 && total > current)); then
       remaining=$(((total - current) / rate))
       if ((remaining > 0)); then
-        line+=" · 剩余约 $(format_elapsed "$remaining")"
+        line+=" · осталось около $(format_elapsed "$remaining")"
       else
-        line+=" · 即将完成"
+        line+=" · скоро завершится"
       fi
     else
       line+=" · $(format_elapsed "$elapsed")"
     fi
   elif ((current > 0)); then
-    line="${label}${spinner:+ ${spinner}} 已处理 $(human "$current")"
+    line="${label}${spinner:+ ${spinner}} обработано $(human "$current")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     line+=" · $(format_elapsed "$elapsed")"
   else
@@ -935,8 +949,8 @@ progress_render() {
 }
 
 progress_tty_draw() {
-  # 用一次写入覆盖旧内容，再清除新内容右侧的残留；不要先输出一整行空格，
-  # 否则 SSH 或刷新较慢的终端会把中间空帧显示成闪烁。
+  # Одной записью перезаписать старое содержимое，И убрать остатки справа от нового содержимого；Не выводить сначала целую строку пробелов，
+  # иначе SSH Медленный терминал может показывать промежуточные пустые кадры как мерцание。
   printf '\r%s\033[K' "$1" >&2
 }
 
@@ -944,15 +958,15 @@ progress_tty_clear() {
   printf '\r\033[K' >&2
 }
 
-# 命令失败只记日志：失败原因由阶段结果与最终结果统一说明，避免屏幕上重复报错。
+# При сбое команды — только в лог：Причину сбоя единообразно описывают этап и итоговый результат，Избежать повторных ошибок на экране。
 progress_finish() {
   local label="$1" rc="$2" elapsed="$3" current="${4:-0}"
   ((rc != 0)) || return 0
   [[ "$current" =~ ^[0-9]+$ ]] || current=0
-  log_line "失败：${label}（退出码 ${rc}，耗时 $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，已处理 %s' "$(human "$current")")）"
+  log_line "сбой：${label}（код выхода ${rc}，длительность $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，обработано %s' "$(human "$current")")）"
 }
 
-# 逐个处理对象时（如扫描容器）在阶段行里显示“第几个/共几个”。
+# при поочерёдной обработке объектов（например сканирование контейнеров）показывать в строке этапа“какой по счёту/всего сколько”。
 progress_count() {
   local label="$1" current="$2" total="$3" item="${4:-}"
   local line
@@ -960,19 +974,19 @@ progress_count() {
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$line")"
   elif ((current == total || current % 20 == 0)); then
-    printf '[进度] %s\n' "$(stage_label "$line")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$line")" >&2
   fi
 }
 
-# 不在 run_with_progress 中的等待循环（如健康检查）用它刷新阶段行。
-# 非终端时每 10 秒最多输出一行，避免刷屏。
+# не в / отсутствует run_with_progress цикл ожидания в（например healthcheck）им обновлять строку этапа。
+# в не-терминале каждые 10 не чаще одной строки в секунду，избегать засорения экрана。
 progress_note() {
   local text="$1" now=$SECONDS
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$text")"
   elif ((now - ${DM_LAST_NOTE_AT:--100} >= 10)); then
     DM_LAST_NOTE_AT=$now
-    printf '[进度] %s\n' "$(stage_label "$text")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$text")" >&2
   fi
 }
 
@@ -992,8 +1006,8 @@ progress_watch() {
   fi
   [[ "$interval" =~ ^[1-9][0-9]*$ ]] || interval=10
   [[ "$stall" =~ ^[1-9][0-9]*$ ]] || stall=30
-  # watcher 被主流程终止时，也必须立即终止其 sleep 子进程。否则 sleep 会继续
-  # 持有命令替换/进程替换的管道，使已经完成的步骤一直等到 interval 到期。
+  # watcher при остановке основным процессом，Немедленно завершить и его sleep дочерний процесс。иначе sleep будет продолжаться
+  # удерживать подстановку команды/конвейер с подстановкой процесса，Дождаться уже завершённых шагов interval истечение срока。
   trap '
     if [[ -n "${timer_pid:-}" ]]; then
       kill "$timer_pid" 2>/dev/null || true
@@ -1002,8 +1016,8 @@ progress_watch() {
     exit 0
   ' TERM INT HUP
   while kill -0 "$owner_pid" 2>/dev/null; do
-    # timer 不需要任何标准流；显式断开可避免它延长调用方管道的生命周期。
-    # stdin 重定向用于关闭继承的管道，不是供 sleep 读取。
+    # timer Стандартные потоки не нужны；Явное закрытие не даёт продлить жизнь pipe вызывающей стороны。
+    # stdin Перенаправление закрывает унаследованный pipe，не предназначен для sleep чтение。
     # shellcheck disable=SC2217
     sleep "$interval" </dev/null >/dev/null 2>&1 &
     timer_pid=$!
@@ -1013,7 +1027,7 @@ progress_watch() {
     current="$(progress_current "$spec")"
     total="$(progress_total "$total_spec")"
     elapsed=$((SECONDS - started))
-    # 速度取指数平滑，避免网络抖动时数字跳得太厉害。
+    # скорость по экспоненциальному сглаживанию，Чтобы при дёргании сети цифры не прыгали слишком сильно。
     if ((SECONDS > last_time)); then
       sample=$(((current - last_bytes) / (SECONDS - last_time)))
       ((sample >= 0)) || sample=0
@@ -1024,7 +1038,7 @@ progress_watch() {
     last_time=$SECONDS
     hint=""
     if ((SECONDS - changed_at >= stall)); then
-      hint="${DM_PROGRESS_HINT:-仍在进行，请耐心等待}"
+      hint="${DM_PROGRESS_HINT:-ещё выполняется，пожалуйста, подождите}"
     fi
     spinner="${frames[$((tick % 10))]}"
     tick=$((tick + 1))
@@ -1032,18 +1046,18 @@ progress_watch() {
       line="$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "$spinner" "$hint")"
       progress_tty_draw "$line"
     else
-      printf '[进度] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
+      printf '[прогресс] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
     fi
   done
   trap - TERM INT HUP
 }
 
-# 运行命令并显示进度。spec/total 的含义见 progress_current / progress_total。
+# Выполнить команду и показать прогресс。spec/total значение см. progress_current / progress_total。
 run_with_progress() {
   local label="$1" spec="$2" total="$3"
   shift 3
   local started=$SECONDS watcher_pid rc current=0 restore_errexit=0
-  log_line "开始：${label}"
+  log_line "старт：${label}"
   case $- in *e*) restore_errexit=1 ;; esac
   progress_watch "$label" "$spec" "$total" "$started" "$$" &
   watcher_pid=$!
@@ -1054,7 +1068,7 @@ run_with_progress() {
   kill "$watcher_pid" 2>/dev/null || true
   wait "$watcher_pid" 2>/dev/null || true
   if [[ -t 2 ]]; then
-    # 回到阶段行，不留下已完成子步骤的进度文字。
+    # вернуться к строке этапа，Не оставлять текст прогресса завершённых подшагов。
     if [[ -n "${DM_STAGE_TITLE:-}" ]]; then
       progress_tty_draw "$(stage_prefix) …"
     else
@@ -1063,7 +1077,7 @@ run_with_progress() {
   fi
   current="$(progress_current "$spec")"
   progress_finish "$label" "$rc" "$((SECONDS - started))" "$current"
-  ((rc != 0)) || log_line "完成：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
+  ((rc != 0)) || log_line "готово：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
   return "$rc"
 }
 
@@ -1085,7 +1099,7 @@ progress_capture_stdout() {
   "$@" >"$outfile"
 }
 
-# 挂载路径判断：重叠检测、宿主机系统路径与软链接解析。主脚本与恢复脚本共用。
+# определение пути монтирования：обнаружение пересечений、Системные пути хоста и разрешение symlink。Общее для главного и restore-скриптов。
 
 mount_paths_overlap() {
   local left="$1" right="$2"
@@ -1095,9 +1109,9 @@ mount_paths_overlap() {
   [[ "$left" == "$right" || "$left" == "${right}/"* || "$right" == "${left}/"* ]]
 }
 
-# 宿主机系统路径只在目标端重建挂载关系，不迁移其内容：这些路径属于宿主机
-# 本身（时区、DNS、内核模块、伪文件系统等），覆盖目标端会破坏新服务器。
-# 第一组匹配自身及其子路径；第二组是只在完全相同时才算系统路径的大目录。
+# Системные пути хоста на целевой стороне — только пересобрать mount，не переносить его содержимое：Эти пути относятся к хосту
+# сам по себе（часовой пояс、DNS、модуль ядра、псевдо-ФС и т.д.），Перезапись на целевой стороне разрушит новый сервер。
+# Первая группа — сам путь и все вложенные；Вторая группа — крупные каталоги, считающиеся системными путями только при полном совпадении。
 SYSTEM_BIND_PREFIXES=(
   /proc /sys /dev /run /var/run /boot /lib/modules /usr/lib/modules
   /var/lib/docker /var/lib/containerd /var/log /etc/docker /etc/systemd
@@ -1123,8 +1137,8 @@ bind_path_is_system() {
   return 1
 }
 
-# bind 源本身是软链接时（如 /srv/app -> /data/app），Docker 挂载的是链接目标。
-# 返回真实路径，供备份真实数据；无法解析时原样返回。
+# bind Когда источник — символьная ссылка（например /srv/app -> /data/app），Docker Смонтирована цель ссылки。
+# вернуть реальный путь，для резервного копирования реальных данных；При невозможности разбора — вернуть как есть。
 bind_resolve_source() {
   local path="$1" resolved=""
   if [[ -L "$path" ]]; then
@@ -1133,7 +1147,7 @@ bind_resolve_source() {
   printf '%s\n' "${resolved:-$path}"
 }
 
-# 容器改名与网络重连：单容器恢复脚本与恢复事务共用，供失败时还原旧容器。
+# Переименование контейнера и переподключение сети：Скрипт одного контейнера общий с транзакцией восстановления，Для отката к старым контейнерам при сбое。
 
 rename_container_with_retry() {
   local old_name="$1" new_name="$2"
@@ -1174,8 +1188,8 @@ restore_container_networks() {
   done < <(jq -c 'to_entries[]?' "$metadata_file")
 }
 
-# Compose 在 com.docker.compose.project.config_files 标签里用逗号连接多个配置
-# 文件（-f a.yml -f b.yml）。没有逗号时兼容按冒号分隔的旧写法（COMPOSE_FILE）。
+# Compose  в  com.docker.compose.project.config_files В label несколько конфигов через запятую
+# файл（-f a.yml -f b.yml）。Без запятой поддерживается старый формат с двоеточием（COMPOSE_FILE）。
 compose_config_files_split() {
   local raw="$1" sep=","
   [[ -n "$raw" ]] || return 0
@@ -1185,9 +1199,9 @@ compose_config_files_split() {
   printf '%s\n' "${parts[@]}" | awk 'NF'
 }
 
-# 等待健康检查的最长时间：至少是 RESTORE_HEALTH_TIMEOUT（默认 60 秒），并且要
-# 够容器自己的健康检查跑完第一次。有的镜像每 60 秒才检查一次（如 Vaultwarden），
-# 固定等 60 秒会在第一次检查出结果之前就判定超时。
+# Максимальное время ожидания healthcheck：как минимум RESTORE_HEALTH_TIMEOUT（по умолчанию 60 с），и необходимо
+# Дождаться первого прохода healthcheck контейнера。у некоторых образов каждые 60 проверять раз в несколько секунд（например Vaultwarden），
+# фиксированное и т.д. 60 Секунды до первого ответа проверки будут считаться таймаутом。
 health_wait_seconds() {
   local base="${1:-60}" needed
   shift
@@ -1206,7 +1220,7 @@ health_wait_seconds() {
   printf '%s\n' "$needed"
 }
 
-# 迁移包摘要、加密与解密。
+# сводка пакета миграции、шифрование и расшифровка。
 
 bundle_download_url() {
   printf '%s\n' "${1%%#*}"
@@ -1278,7 +1292,7 @@ bundle_hmac_sha256_file() {
   valid_hex_length "$mac_key" 64 || return 2
   valid_hex_length "$iv" 32 || return 2
   command -v openssl >/dev/null 2>&1 || return 127
-  # openssl enc 不提供 AEAD；使用独立密钥认证“版本 + IV + 密文”，并在解密前验证。
+  # openssl enc не предоставляется AEAD；Аутентификация отдельным ключом“версия + IV + шифротекст”，и проверить перед расшифровкой。
   digest="$({
     printf 'docker-migrate:%s\0%s\0' "$BUNDLE_ENCRYPTION_SCHEME" "${iv,,}"
     cat -- "$file"
@@ -1294,8 +1308,8 @@ bundle_file_digests() {
   valid_hex_length "$mac_key" 64 || return 2
   valid_hex_length "$iv" 32 || return 2
 
-  # Python 可在一次顺序读取中同时计算来源 SHA 与 encrypt-then-MAC 摘要。
-  # 它是可选加速路径；极简系统仍回退到现有 OpenSSL/SHA 工具，不影响可用性。
+  # Python За один последовательный проход можно вычислить источник SHA  и  encrypt-then-MAC сводка。
+  # Это необязательный ускоренный путь；На минимальных системах — по-прежнему использовать существующий OpenSSL/SHA утилита，не влияет на доступность。
   if command -v python3 >/dev/null 2>&1; then
     result="$(python3 -c '
 import hashlib
@@ -1361,8 +1375,8 @@ bundle_pack_encrypt_directory() {
   rm -f -- "$output"
 
   if command -v python3 >/dev/null 2>&1; then
-    # 压缩、加密、落盘和两个摘要在同一条流水线完成：不再生成明文 tar.gz，
-    # 密文也无需为了 HMAC/SHA 再从磁盘完整读取一次。
+    # сжатие、шифрование、Запись на диск и оба summary в одном пайплайне：больше не генерировать открытый текст tar.gz，
+    # для шифротекста также не нужно ради HMAC/SHA Ещё раз полностью прочитать с диска。
     if result="$(
       tar -C "$bundle_root" -cf - "$member" |
         progress_meter "$count_file" |
@@ -1395,7 +1409,7 @@ print(sha.hexdigest() + "\t" + mac.hexdigest())
       return "$rc"
     fi
   else
-    # 无 Python 时仍保留流式压缩加密和格式兼容，只在生成后回退为摘要扫描。
+    #  нет  Python Сохранить потоковое сжатие, шифрование и совместимость формата，После генерации откатиться к сканированию по digest。
     if tar -C "$bundle_root" -cf - "$member" |
       progress_meter "$count_file" |
       gzip_compress_stream |
@@ -1438,14 +1452,14 @@ bundle_decrypt_file() {
   fi
 }
 
-# 迁移包结构：校验清单、manifest 与归档安全检查、恢复结果统计。
+# структура пакета миграции：контрольный список проверки、manifest и проверка безопасности архива、статистика результатов восстановления。
 
 json_array_from_lines() {
   if [[ $# -eq 0 ]]; then
     echo '[]'
     return 0
   fi
-  # 过滤空行，避免空数组被序列化成 [""]。
+  # отфильтровать пустые строки，Избежать сериализации пустого массива в [""]。
   printf '%s\n' "$@" | awk 'NF' | jq -R . | jq -cs .
 }
 
@@ -1458,7 +1472,7 @@ generate_bundle_checksums() {
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     digest="$(sha256_file "$file")" || {
-      RED "[ERR] 系统缺少 SHA-256 工具（sha256sum/shasum/openssl）。"
+      RED "[ERR] в системе отсутствует SHA-256 утилита（sha256sum/shasum/openssl）。"
       return 1
     }
     printf '%s\t%s\n' "$digest" "$rel" >>"$manifest"
@@ -1471,39 +1485,39 @@ verify_bundle_checksums() {
   local expected rel file actual count=0
   local -A verified_paths=()
   [[ -f "$manifest" ]] || {
-    RED "[ERR] 迁移包缺少 checksums.sha256。"
+    RED "[ERR] в пакете миграции отсутствует checksums.sha256。"
     return 1
   }
   while IFS=$'\t' read -r expected rel; do
     [[ -n "$expected" && -n "$rel" ]] || continue
     case "$rel" in
       /* | .. | ../* | */../* | */..)
-        RED "[ERR] 校验清单含危险路径：$rel"
+        RED "[ERR] Контрольный список содержит опасные пути：$rel"
         return 1
         ;;
     esac
     file="${bundle_dir}/${rel}"
     [[ -f "$file" ]] || {
-      RED "[ERR] 迁移包缺少文件：$rel"
+      RED "[ERR] в пакете миграции отсутствует файл：$rel"
       return 1
     }
     actual="$(sha256_file "$file")" || return 1
     [[ "$actual" == "$expected" ]] || {
-      RED "[ERR] 文件完整性校验失败：$rel"
+      RED "[ERR] Проверка целостности файла не пройдена：$rel"
       return 1
     }
     verified_paths["$rel"]=1
     count=$((count + 1))
   done <"$manifest"
   ((count > 0)) || {
-    RED "[ERR] 校验清单为空。"
+    RED "[ERR] список проверки пуст。"
     return 1
   }
   while IFS= read -r -d '' file; do
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     if [[ -z "${verified_paths["$rel"]+present}" ]]; then
-      RED "[ERR] 迁移包含未纳入校验清单的文件：$rel"
+      RED "[ERR] Миграция включает файлы вне контрольного списка：$rel"
       return 1
     fi
   done < <(find "$bundle_dir" -type f -print0)
@@ -1555,15 +1569,15 @@ bundle_manifest_is_safe() {
 archive_layout_is_safe() {
   local archive="$1"
   local entry
-  # 在同一次成员列表扫描中同时确认归档可读并校验路径；pipefail 会保留 tar
-  # 解压列表失败的状态，避免为了取得退出码再完整解压一遍 gzip 流。
+  # В одном проходе по списку членов архива одновременно проверить читаемость и пути；pipefail будет сохранено tar
+  # Состояние при сбое распаковки списка，Чтобы не распаковывать целиком ради кода выхода gzip поток。
   tar -tzf "$archive" 2>/dev/null |
     while IFS= read -r entry; do
       case "$entry" in
         /* | .. | ../* | */../* | */..) exit 1 ;;
       esac
     done || return 1
-  # 顶层迁移包不需要符号链接或硬链接；拒绝它们可避免解压路径绕过。
+  # Верхний пакет миграции не должен содержать symlink или hard link；Отклонение не даёт обойти путь распаковки。
   ! tar -tvzf "$archive" | awk 'substr($1,1,1) ~ /^[lh]$/ { bad=1 } END { exit bad ? 0 : 1 }'
 }
 
@@ -1619,26 +1633,26 @@ collect_restore_result_metrics() {
     "$total" "$running" "$paused" "$stopped" "$missing" "$volumes" "$binds"
 }
 
-# 迁移计划（plan.json）：新服务器在下载迁移包之前用它做预检。
+# план миграции（plan.json）：На новом сервере до загрузки пакета миграции использовать это для префлайта。
 #
-# 源端打包时根据迁移清单与容器配置生成，内容只有“迁移需要什么”：CPU 架构、
-# 容器端口、网络网段、数据卷与目录大小等，没有任何业务数据。它既放进迁移包，
-# 也单独加密后与迁移包一起提供下载；新服务器从同一个链接推算出它的地址，
-# 用户只需要复制一个链接。
+# На источнике упаковка по списку миграции и конфигурации контейнеров，содержимое только“что нужно для миграции”：CPU архитектура、
+# порт контейнера、сетевой сегмент、Размеры volume и каталогов и т. п.，Нет рабочих данных。он также включается в пакет миграции，
+# Отдельно шифруется и выкладывается вместе с пакетом миграции；Новый сервер вычисляет адрес из той же ссылки，
+# Пользователю достаточно скопировать одну ссылку。
 
-# 下载链接 → 迁移计划地址：同一随机路径下，把 .tar.gz.enc 换成 .plan。
+# ссылка скачивания → адрес плана миграции：под тем же случайным путём， .tar.gz.enc заменить на .plan。
 plan_url_from_bundle_url() {
   local url="${1%%#*}"
   [[ "$url" == *.tar.gz.enc ]] || return 1
   printf '%s.plan\n' "${url%.tar.gz.enc}"
 }
 
-# 计划使用与迁移包不同的 IV：同一把 CTR 密钥绝不能重复使用同一个 IV。
+# Планируется иное, чем в пакете миграции IV：тот же CTR Ключ нельзя использовать повторно IV。
 plan_iv() {
   printf 'docker-migrate-plan:%s' "${1,,}" | openssl dgst -sha256 2>/dev/null | awk '{print substr($NF, 1, 32)}'
 }
 
-# 生成迁移计划（输出到标准输出）。
+# создать план миграции（вывод в stdout）。
 plan_build() {
   local bundle_dir="$1" images_bytes="${2:-0}" plain_bytes
   plain_bytes="$(path_size_bytes "$bundle_dir")"
@@ -1688,7 +1702,7 @@ plan_build() {
     }'
 }
 
-# 加密迁移计划：输出文件第一行是签名（HMAC），其后是密文。
+# зашифровать план миграции：Первая строка выходного файла — подпись（HMAC），далее следует шифротекст。
 plan_encrypt() {
   local input="$1" output="$2" encryption_key="$3" mac_key="$4" iv="$5" piv tmp mac
   piv="$(plan_iv "$iv")"
@@ -1709,7 +1723,7 @@ plan_encrypt() {
   rm -f "$tmp"
 }
 
-# 验证签名并解密迁移计划。签名不符时返回 2（文件被篡改或链接不完整）。
+# Проверить подпись и расшифровать план миграции。при несовпадении подписи возвращает 2（Файл изменён или ссылка неполная）。
 plan_decrypt() {
   local input="$1" output="$2" encryption_key="$3" mac_key="$4" iv="$5" piv tmp mac
   piv="$(plan_iv "$iv")"
@@ -1731,16 +1745,16 @@ plan_decrypt() {
   jq -e '.version == 1' "$output" >/dev/null 2>&1 || return 1
 }
 
-# 迁移前预检：在下载迁移包、改动新服务器之前，根据迁移计划找出会让迁移失败的问题。
+# префлайт миграции：при скачивании пакета миграции、До изменений на новом сервере，По плану миграции найти проблемы, из‑за которых миграция провалится。
 #
-# 问题分三级：
-#   info  只提示，不停下（如 Docker 版本较旧）
-#   ask   会导致迁移失败但可以处理，停下来让用户针对性地选择（如端口被占用）
-#   stop  无法继续（如 CPU 架构不同）
-# 用户的选择写进“恢复决定”文件（JSON），恢复脚本按它执行：换端口、跳过项目、
-# 改为自动分配 IP 等。检查逻辑用 python3 实现（新服务器恢复时本来就需要它）。
+# проблемы трёх уровней：
+#   info  только уведомление，без остановки（например Docker версия устарела）
+#   ask   Миграция провалится, но это можно обработать，Остановиться, чтобы пользователь выбрал целенаправленно（если порт занят）
+#   stop  невозможно продолжить（например CPU архитектура отличается）
+# выбор пользователя записывается в“решения восстановления”файл（JSON），Restore-скрипт выполняет по нему：сменить порт、пропустить проект、
+# переключить на автоназначение IP  и т.д.。для логики проверки python3 реализация（На новом сервере при восстановлении это и так нужно）。
 
-# 输出检查结果 JSON：{"issues": [...], "summary": {...}}。
+# вывести результат проверки JSON：{"issues": [...], "summary": {...}}。
 preflight_collect() {
   local plan="$1" decisions="$2" base_dir="$3"
   python3 - "$plan" "$decisions" "$base_dir" <<'PREFLIGHT_PY'
@@ -1780,7 +1794,7 @@ def human(n):
 
 
 def cjk_spaced(text):
-    """中文排版：与英文或数字相邻时加一个空格，与中文或全角符号相邻时不加。"""
+    """китайская вёрстка текста：Пробел рядом с латиницей или цифрами，Рядом с китайским или полноширинными символами — без пробела。"""
     if not text:
         return text
     left = " " if ord(text[0]) < 128 and text[0].isalnum() else ""
@@ -1825,7 +1839,7 @@ plan_names = {c["name"] for c in containers}
 used_volumes = {v for c in containers for v in c.get("volumes", [])}
 used_binds = {b for c in containers for b in c.get("binds", [])}
 
-# ---------- Docker 环境 ----------
+# ---------- Docker окружение ----------
 rc, out = run(["docker", "info", "--format", "{{json .}}"])
 try:
     info = json.loads(out) if rc == 0 else {}
@@ -1838,8 +1852,8 @@ src_arch = plan.get("source", {}).get("arch", "")
 dst_arch = info.get("Architecture", "") or os.uname().machine
 if src_arch and dst_arch and arch_alias.get(src_arch, src_arch) != arch_alias.get(dst_arch, dst_arch):
     add("stop", "arch",
-        "两台服务器的 CPU 类型不同：旧服务器是 %s，新服务器是 %s" % (src_arch, dst_arch),
-        "容器镜像只能在相同 CPU 类型的服务器上运行，请换一台和旧服务器相同类型的服务器")
+        "двух серверов CPU разный тип：исходный сервер — %s，новый сервер — %s" % (src_arch, dst_arch),
+        "Образ контейнера можно запускать только на CPU сервере того же типа，Используйте новый сервер того же типа, что и старый")
 
 
 def version_tuple(v):
@@ -1851,25 +1865,25 @@ src_ver = plan.get("source", {}).get("docker", "")
 dst_ver = info.get("ServerVersion", "")
 if version_tuple(src_ver) and version_tuple(dst_ver) and version_tuple(dst_ver) < version_tuple(src_ver):
     add("info", "docker_version",
-        "新服务器的 Docker（%s）比旧服务器（%s）旧，一般不影响迁移" % (dst_ver, src_ver))
+        "нового сервера Docker（%s）чем на исходном сервере（%s）старый，обычно не влияет на миграцию" % (dst_ver, src_ver))
 
 if any(c.get("project") for c in containers):
     has_plugin = run(["docker", "compose", "version"])[0] == 0
     if not has_plugin and not shutil.which("docker-compose"):
         add("stop", "compose",
-            "要迁移 Compose 项目，但新服务器没有安装 Docker Compose",
-            "先安装 Docker Compose（例如 apt install docker-compose-plugin）再重试")
+            "для миграции Compose проект，Но на новом сервере не установлено Docker Compose",
+            "сначала установить Docker Compose（например apt install docker-compose-plugin）повторите снова")
 
 runtimes = set((info.get("Runtimes") or {}).keys())
 for c in containers:
     rt = c.get("runtime", "")
     if rt and rt != "runc" and runtimes and rt not in runtimes:
-        add("stop", "runtime", "容器 %s 需要 %s 运行环境，新服务器没有安装" % (c["name"], rt),
-            "先在新服务器安装它（例如 NVIDIA 显卡需要安装 NVIDIA Container Toolkit）再重试")
+        add("stop", "runtime", "контейнер %s нужно %s runtime，на новом сервере не установлено" % (c["name"], rt),
+            "Сначала установите на новом сервере（например NVIDIA для GPU нужна установка NVIDIA Container Toolkit）повторите снова")
     for dev in c.get("devices", []):
         if dev and not os.path.exists(dev):
-            add("stop", "device", "容器 %s 需要设备 %s，新服务器上没有" % (c["name"], dev),
-                "确认新服务器有这个硬件并已安装驱动")
+            add("stop", "device", "контейнер %s требуется устройство %s，на новом сервере нет" % (c["name"], dev),
+                "Убедиться, что на новом сервере есть это железо и установлен драйвер")
 
 volume_plugins = set((info.get("Plugins") or {}).get("Volume") or [])
 for v in plan.get("volumes", []):
@@ -1877,22 +1891,22 @@ for v in plan.get("volumes", []):
         continue
     driver = v.get("driver", "local")
     if driver != "local" and volume_plugins and driver not in volume_plugins:
-        add("stop", "volume_plugin", "数据卷 %s 使用 %s 插件存储，新服务器没有安装这个插件" % (v["name"], driver),
-            "先在新服务器安装 %s 卷插件再重试" % driver)
+        add("stop", "volume_plugin", "том данных %s использовать %s хранилище плагинов，На новом сервере не установлен этот plugin" % (v["name"], driver),
+            "Сначала установите на новом сервере %s повторите после плагина томов" % driver)
 
 mem_total = info.get("MemTotal") or 0
 mem_need = sum(int(c.get("memory") or 0) for c in containers)
 if mem_total and mem_need > mem_total:
-    add("info", "memory", "容器设置的内存上限合计 %s，超过新服务器的内存 %s，内存紧张时容器可能被系统结束"
+    add("info", "memory", "Суммарный лимит памяти контейнеров %s，Превышает объём памяти нового сервера %s，При нехватке памяти контейнер может быть убит системой"
         % (human(mem_need), human(mem_total)))
 
-# ---------- 磁盘空间 ----------
+# ---------- место на диске ----------
 sizes = plan.get("sizes", {})
 bundle = int(sizes.get("bundle") or 0)
 kept_volume_bytes = sum(int(v.get("bytes") or 0) for v in plan.get("volumes", [])
                         if v["name"] in keep_volumes or v["name"] not in used_volumes)
 docker_need = int(sizes.get("images") or 0) + int(sizes.get("volumes") or 0) - kept_volume_bytes
-# 在已解压的迁移包里手动恢复时，下载和解压所需空间已经用掉了，不再计算。
+# При ручном восстановлении в уже распакованном пакете，Место уже занято загрузкой и распаковкой，больше не вычислять。
 skip_base = os.environ.get("PREFLIGHT_SKIP_BASE_DISK") == "1"
 if skip_base:
     bundle = 0
@@ -1900,26 +1914,26 @@ base_need = 2 * bundle
 base_free, base_dev = free_bytes(base_dir)
 root_free, root_dev = free_bytes(info.get("DockerRootDir") or "/var/lib/docker")
 if base_free is not None and root_free is not None and base_dev == root_dev:
-    # 同一块磁盘：解压出的迁移包与加载后的镜像、数据卷会同时存在。
+    # тот же диск：Распакованный пакет и загруженные образы、Volume будут существовать одновременно。
     total = max(base_need, bundle + docker_need)
     if base_free < total:
         add("ask", "disk_base",
-            "磁盘空间不够：迁移需要约 %s，%s 所在磁盘只剩 %s" % (human(total), base_dir, human(base_free)),
-            "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件",
+            "недостаточно места на диске：для миграции нужно примерно %s，%s на диске осталось %s" % (human(total), base_dir, human(base_free)),
+            "освободите диск и проверьте снова，или укажите другой каталог с большим свободным местом для скачивания",
             need=total, free=base_free)
     elif base_free < total * 1.2:
-        add("info", "disk_tight", "磁盘空间偏紧：迁移需要约 %s，剩余 %s" % (human(total), human(base_free)))
+        add("info", "disk_tight", "мало места на диске：для миграции нужно примерно %s，остаток %s" % (human(total), human(base_free)))
 else:
     if base_free is not None and base_free < base_need:
         add("ask", "disk_base",
-            "磁盘空间不够：下载和解压需要约 %s，%s 所在磁盘只剩 %s" % (human(base_need), base_dir, human(base_free)),
-            "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件",
+            "недостаточно места на диске：Загрузка и распаковка займут около %s，%s на диске осталось %s" % (human(base_need), base_dir, human(base_free)),
+            "освободите диск и проверьте снова，или укажите другой каталог с большим свободным местом для скачивания",
             need=base_need, free=base_free)
     root = info.get("DockerRootDir") or "/var/lib/docker"
     if root_free is not None and root_free < docker_need:
         add("ask", "disk_docker",
-            "磁盘空间不够：Docker 存放镜像和数据卷需要约 %s，%s 所在磁盘只剩 %s" % (human(docker_need), root, human(root_free)),
-            "清理磁盘后重新检查（docker system prune 可以清理不用的镜像和容器）",
+            "недостаточно места на диске：Docker Для образов и volume нужно около %s，%s на диске осталось %s" % (human(docker_need), root, human(root_free)),
+            "освободите диск и проверьте снова（docker system prune Можно очистить неиспользуемые образы и контейнеры）",
             need=docker_need, free=root_free)
 
 for b in plan.get("binds", []):
@@ -1929,10 +1943,10 @@ for b in plan.get("binds", []):
     free, _ = free_bytes(b["host"])
     if free is not None and need and free < need:
         add("ask", "disk_bind",
-            "磁盘空间不够：目录 %s 需要约 %s，所在磁盘只剩 %s" % (b["host"], human(need), human(free)),
-            "清理这块磁盘后重新检查", need=need, free=free)
+            "недостаточно места на диске：каталог %s требуется примерно %s，на диске осталось %s" % (b["host"], human(need), human(free)),
+            "Освободите место на диске и проверьте снова", need=need, free=free)
 
-# ---------- 已有的同名容器、Compose 项目、数据卷 ----------
+# ---------- уже существующего одноимённого контейнера、Compose проект、том данных ----------
 rc, out = run(["docker", "ps", "-a", "--format",
                '{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Ports}}'])
 existing = {}
@@ -1947,18 +1961,18 @@ for c in containers:
     if c.get("project") or c["name"] not in existing or c["name"] in replace_containers:
         continue
     if policy == "fail":
-        add("stop", "existing_container", "新服务器上已经有同名容器 %s（RESTORE_EXISTING=fail 不允许替换）" % c["name"],
-            "删除这个容器，或改用 RESTORE_EXISTING=replace")
+        add("stop", "existing_container", "на новом сервере уже есть контейнер с таким именем %s（RESTORE_EXISTING=fail замена запрещена）" % c["name"],
+            "удалить этот контейнер，или используйте RESTORE_EXISTING=replace")
     elif policy not in ("replace", "skip"):
-        add("ask", "existing_container", "新服务器上已经有同名容器 %s" % c["name"], container=c["name"])
+        add("ask", "existing_container", "на новом сервере уже есть контейнер с таким именем %s" % c["name"], container=c["name"])
 for project in sorted({c["project"] for c in containers if c.get("project")}):
     if project not in existing_projects or project in replace_projects:
         continue
     if policy == "fail":
-        add("stop", "existing_project", "新服务器上已经有同名的 Compose 项目 %s（RESTORE_EXISTING=fail 不允许替换）" % project,
-            "删除这个项目的容器，或改用 RESTORE_EXISTING=replace")
+        add("stop", "existing_project", "на новом сервере уже есть одноимённый Compose проект %s（RESTORE_EXISTING=fail замена запрещена）" % project,
+            "Удалить контейнеры этого проекта，или используйте RESTORE_EXISTING=replace")
     elif policy not in ("replace", "skip"):
-        add("ask", "existing_project", "新服务器上已经有同名的 Compose 项目 %s" % project, project=project)
+        add("ask", "existing_project", "на новом сервере уже есть одноимённый Compose проект %s" % project, project=project)
 
 for v in plan.get("volumes", []):
     if v["name"] not in used_volumes or v["name"] in keep_volumes:
@@ -1972,11 +1986,11 @@ for v in plan.get("volumes", []):
         continue
     if (cur.get("Driver") or "local") != v.get("driver", "local") or (cur.get("Options") or {}) != (v.get("opts") or {}):
         add("ask", "volume_mismatch",
-            "新服务器已有同名数据卷 %s，但它的存储方式和旧服务器不同" % v["name"], volume=v["name"])
+            "На новом сервере уже есть volume с тем же именем %s，Но способ хранения отличается от старого сервера" % v["name"], volume=v["name"])
     else:
-        add("info", "volume_replace", "数据卷 %s 已存在，迁移的数据会替换它（失败时自动还原）" % v["name"])
+        add("info", "volume_replace", "том данных %s уже существует，Перенесённые данные его заменят（при сбое автоматически откатывается）" % v["name"])
 
-# ---------- 网络 ----------
+# ---------- сеть ----------
 target_nets = {}
 rc, out = run(["docker", "network", "ls", "-q"])
 ids = out.split()
@@ -1999,7 +2013,7 @@ for name, net in plan_nets.items():
     if name not in used_nets or name in ("bridge", "host", "none") or net.get("compose"):
         continue
     if net.get("driver") in ("macvlan", "ipvlan"):
-        add("info", "macvlan", "网络 %s 使用 %s，需要新服务器的网卡名称和旧服务器一致" % (name, net["driver"]))
+        add("info", "macvlan", "сеть %s использовать %s，Нужно, чтобы имя сетевой карты на новом сервере совпадало со старым" % (name, net["driver"]))
     if name in reuse_network or name in auto_subnet:
         continue
     wanted = [s for s in net.get("subnets", []) if s]
@@ -2007,8 +2021,8 @@ for name, net in plan_nets.items():
         have = target_nets[name]
         if sorted(have["subnets"]) != sorted(wanted) or have["driver"] != net.get("driver", "bridge"):
             add("ask", "network_mismatch",
-                "新服务器已有同名网络 %s，但网段不同（旧服务器 %s，新服务器 %s）"
-                % (name, "、".join(wanted) or "自动", "、".join(have["subnets"]) or "自动"), network=name)
+                "На новом сервере уже есть сеть с таким именем %s，но подсеть другая（исходный сервер %s，новый сервер %s）"
+                % (name, "、".join(wanted) or "авто", "、".join(have["subnets"]) or "авто"), network=name)
         continue
     for subnet in wanted:
         try:
@@ -2025,7 +2039,7 @@ for name, net in plan_nets.items():
                     pass
         if clash:
             add("ask", "subnet_conflict",
-                "网络 %s 要用的网段 %s 和新服务器上的网络 %s（%s）重叠" % (name, subnet, clash[0], clash[1]),
+                "сеть %s подсеть для использования %s И сеть на новом сервере %s（%s）перекрытие" % (name, subnet, clash[0], clash[1]),
                 network=name)
             break
 
@@ -2037,10 +2051,10 @@ for c in containers:
             continue
         holder = target_nets.get(name, {}).get("ips", {}).get(ip)
         if holder and holder != c["name"] and holder not in plan_names:
-            add("ask", "ip_conflict", "网络 %s 中的 IP %s 已被容器 %s 使用，容器 %s 需要它" % (name, ip, holder, c["name"]),
+            add("ask", "ip_conflict", "сеть %s  в  IP %s занят контейнером %s использовать，контейнер %s он необходим" % (name, ip, holder, c["name"]),
                 container=c["name"], network=name)
 
-# ---------- 端口 ----------
+# ---------- порт ----------
 WILD = {"", "0.0.0.0", "::", "*", "[::]"}
 
 
@@ -2064,7 +2078,7 @@ def parse_listeners():
             proc = ""
             m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
             if m:
-                proc = "%s（进程 %s）" % (m.group(1), m.group(2))
+                proc = "%s（процесс %s）" % (m.group(1), m.group(2))
             if port.isdigit():
                 found.append((proto, host, port, proc))
     return tool, found
@@ -2080,12 +2094,12 @@ for cname, e in existing.items():
 def port_holder(proto, host_ip, port):
     owner = docker_ports.get((proto, port))
     if owner:
-        return "容器 %s" % owner, owner
+        return "контейнер %s" % owner, owner
     for p, host, lport, proc in listeners:
         if p == proto and lport == port and (host_ip in WILD or host in WILD or host == host_ip):
             if "docker-proxy" in proc:
                 continue
-            return proc or "其他程序", None
+            return proc or "другие программы", None
     return None, None
 
 
@@ -2102,20 +2116,20 @@ for c in containers:
         holder, owner = port_holder(p.get("proto", "tcp"), p.get("host_ip", ""), port)
         if not holder:
             continue
-        # 占用端口的正是将被替换的同名容器：恢复时它会先停止，不算冲突。
+        # Порт занимает одноимённый контейнер, который будет заменён：При восстановлении сначала остановит，не считается конфликтом。
         if owner and owner in plan_names:
             continue
         busy = {(pr, po) for pr, _, po, _ in listeners} | set(docker_ports.keys()) | requested
         suggest = next((str(x) for x in range(int(port) + 1, min(int(port) + 200, 65536))
                         if (p.get("proto", "tcp"), str(x)) not in busy), "")
         add("ask", "port",
-            "端口 %s 已被%s占用，%s需要使用它" % (port, cjk_spaced(holder),
-                ("Compose 项目 %s 的容器 %s " % (c["project"], c["name"])) if c.get("project") else ("容器 %s " % c["name"])),
+            "порт %s занят %sзанятость，%sнужно использовать его" % (port, cjk_spaced(holder),
+                ("Compose проект %s контейнер %s " % (c["project"], c["name"])) if c.get("project") else ("контейнер %s " % c["name"])),
             container=c["name"], project=c.get("project", ""), host_ip=p.get("host_ip", ""),
             host_port=str(p["host_port"]), current_port=port, container_port=str(p["container_port"]),
             proto=p.get("proto", "tcp"), holder=holder, suggest=suggest)
 if tool is None and any(c.get("ports") for c in containers):
-    add("info", "port_unchecked", "新服务器没有 ss 命令，无法提前检查端口是否被占用")
+    add("info", "port_unchecked", "на новом сервере нет ss команда，Заранее нельзя проверить занятость порта")
 
 need = max(base_need, bundle + docker_need)
 json.dump({"issues": issues, "summary": {"containers": len(containers), "need_bytes": need}},
@@ -2123,7 +2137,7 @@ json.dump({"issues": issues, "summary": {"containers": len(containers), "need_by
 PREFLIGHT_PY
 }
 
-# ---------- 恢复决定文件 ----------
+# ---------- файл решений восстановления ----------
 
 preflight_decide() {
   local file="$1" filter="$2"
@@ -2133,18 +2147,18 @@ preflight_decide() {
   jq "$@" "$filter" "$file" >"$tmp" && mv "$tmp" "$file"
 }
 
-# 读取一个选项编号；回车选默认值。非交互时直接使用默认值。
+# Прочитать номер варианта；Enter — значение по умолчанию。В неинтерактивном режиме — значения по умолчанию。
 preflight_choose() {
   local max="$1" default="$2" answer
   while :; do
-    printf '请选择 [%s]：' "$default" >&2
+    printf 'выберите [%s]：' "$default" >&2
     read -r answer </dev/tty || answer=""
     answer="${answer:-$default}"
     if [[ "$answer" =~ ^[0-9]+$ ]] && ((answer >= 1 && answer <= max)); then
       printf '%s\n' "$answer"
       return 0
     fi
-    printf '请输入 1 到 %s 之间的数字。\n' "$max" >&2
+    printf 'введите 1  до  %s число между。\n' "$max" >&2
   done
 }
 
@@ -2152,8 +2166,8 @@ preflight_option() {
   printf '  %s) %s\n' "$1" "$2" >&2
 }
 
-# 处理一个“需要用户选择”的问题。返回 0 表示已处理（或选择了重新检查），
-# 返回 1 表示用户选择取消。auto=1 时自动采用推荐做法，无法自动处理时返回 1。
+# обработать один“требуется выбор пользователя”проблема。вернуться 0 означает обработано（Или выбрана повторная проверка），
+# вернуться 1 Означает отмену пользователем。auto=1 Автоматически применяется рекомендуемый подход，При невозможности автообработки — вернуть 1。
 preflight_resolve() {
   local issue="$1" decisions="$2" index="$3" total="$4" auto="$5"
   local kind title choice container project port new_port network volume
@@ -2165,7 +2179,7 @@ preflight_resolve() {
   volume="$(jq -r '.volume // ""' <<<"$issue")"
 
   if [[ "$auto" != "1" ]]; then
-    printf '\n问题 %s/%s：' "$index" "$total" >&2
+    printf '\nпроблема %s/%s：' "$index" "$total" >&2
   fi
   case "$kind" in
     port)
@@ -2173,20 +2187,20 @@ preflight_resolve() {
       new_port="$(jq -r '.suggest // ""' <<<"$issue")"
       if [[ -n "$project" ]]; then
         if [[ "$auto" == "1" ]]; then
-          log_line "无法自动处理：${title}"
+          log_line "нельзя обработать автоматически：${title}"
           return 1
         fi
-        printf '%s\n' "$(screen_color '1;33' "⚠️  端口被占用，Compose 项目 ${project} 无法启动")" >&2
+        printf '%s\n' "$(screen_color '1;33' "⚠️  порт занят，Compose проект ${project} не удалось запустить")" >&2
         printf '  %s\n' "$title" >&2
-        printf '  请自行停止占用端口的程序，或修改 %s 的 compose 文件中的端口后再继续。\n' "$project" >&2
-        preflight_option 1 "我已处理好，重新检查（推荐）"
-        preflight_option 2 "暂时跳过 ${project} 项目，继续迁移其他容器"
-        preflight_option 3 "取消恢复"
+        printf '  Остановите программу, занимающую порт, самостоятельно，или изменить %s   compose После портов в файле — продолжить。\n' "$project" >&2
+        preflight_option 1 "я уже обработал，проверить снова（рекомендуется）"
+        preflight_option 2 "временно пропустить ${project} проект，Продолжить миграцию других контейнеров"
+        preflight_option 3 "отменить восстановление"
         choice="$(preflight_choose 3 1)"
         case "$choice" in
           2) preflight_decide "$decisions" '.skip_projects = ((.skip_projects // []) + [$p] | unique) |
                .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: $r}])' \
-            --arg p "$project" --arg r "端口 ${port} 被占用" ;;
+            --arg p "$project" --arg r "порт ${port} занят" ;;
           3) return 1 ;;
         esac
         return 0
@@ -2197,22 +2211,22 @@ preflight_resolve() {
       else
         printf '%s\n' "$title" >&2
         if [[ -n "$new_port" ]]; then
-          preflight_option 1 "改用空闲端口 ${new_port}（推荐）"
+          preflight_option 1 "использовать свободный порт ${new_port}（рекомендуется）"
         else
-          preflight_option 1 "改用其他端口（附近没有找到空闲端口，需要手动输入）"
+          preflight_option 1 "использовать другой порт（Рядом не найден свободный порт，требуется ввод вручную）"
         fi
-        preflight_option 2 "输入其他端口"
-        preflight_option 3 "我先停掉占用端口的程序，然后重新检查"
-        preflight_option 4 "不对外开放这个端口"
-        preflight_option 5 "取消恢复"
+        preflight_option 2 "введите другой порт"
+        preflight_option 3 "Сначала остановлю программу, занимающую порт，затем проверьте снова"
+        preflight_option 4 "Этот порт не открывать наружу"
+        preflight_option 5 "отменить восстановление"
         choice="$(preflight_choose 5 1)"
       fi
       if [[ "$choice" == 1 && -z "$new_port" ]] || [[ "$choice" == 2 ]]; then
         while :; do
-          printf '新端口：' >&2
+          printf 'новый порт：' >&2
           read -r new_port </dev/tty || new_port=""
           [[ "$new_port" =~ ^[0-9]+$ ]] && ((new_port >= 1 && new_port <= 65535)) && break
-          printf '请输入 1 到 65535 之间的端口号。\n' >&2
+          printf 'введите 1  до  65535 номер порта между。\n' >&2
         done
         choice=1
       fi
@@ -2235,22 +2249,22 @@ preflight_resolve() {
         choice=1
       else
         printf '%s\n' "$title" >&2
-        preflight_option 1 "替换它（推荐，迁移失败时会自动还原）"
+        preflight_option 1 "заменить его（рекомендуется，При сбое миграции выполнится автоматический откат）"
         if [[ "$kind" == existing_project ]]; then
-          preflight_option 2 "保留已有的，跳过这个项目"
+          preflight_option 2 "оставить существующее，пропустить этот проект"
         else
-          preflight_option 2 "保留已有的，跳过这个容器"
+          preflight_option 2 "оставить существующее，пропустить этот контейнер"
         fi
-        preflight_option 3 "取消恢复"
+        preflight_option 3 "отменить восстановление"
         choice="$(preflight_choose 3 1)"
       fi
       case "$kind:$choice" in
         existing_container:1) preflight_decide "$decisions" '.replace_containers = ((.replace_containers // []) + [$c] | unique)' --arg c "$container" ;;
         existing_container:2) preflight_decide "$decisions" '.skip_containers = ((.skip_containers // []) + [$c] | unique) |
-          .skipped_reasons = ((.skipped_reasons // []) + [{container: $c, reason: "保留新服务器上已有的容器"}])' --arg c "$container" ;;
+          .skipped_reasons = ((.skipped_reasons // []) + [{container: $c, reason: "Сохранить существующие контейнеры на новом сервере"}])' --arg c "$container" ;;
         existing_project:1) preflight_decide "$decisions" '.replace_projects = ((.replace_projects // []) + [$p] | unique)' --arg p "$project" ;;
         existing_project:2) preflight_decide "$decisions" '.skip_projects = ((.skip_projects // []) + [$p] | unique) |
-          .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: "保留新服务器上已有的项目"}])' --arg p "$project" ;;
+          .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: "Сохранить существующие проекты на новом сервере"}])' --arg p "$project" ;;
         *:3) return 1 ;;
       esac
       ;;
@@ -2260,11 +2274,11 @@ preflight_resolve() {
       else
         printf '%s\n' "$title" >&2
         case "$kind" in
-          ip_conflict) preflight_option 1 "改为由 Docker 自动分配 IP（推荐）" ;;
-          subnet_conflict) preflight_option 1 "让 Docker 自动选择一个不冲突的网段，网络里的容器改为自动分配 IP（推荐）" ;;
-          network_mismatch) preflight_option 1 "继续使用新服务器上已有的这个网络，容器改为自动分配 IP（推荐）" ;;
+          ip_conflict) preflight_option 1 "изменить на Docker автоназначение IP（рекомендуется）" ;;
+          subnet_conflict) preflight_option 1 "  Docker Автовыбор подсети без конфликта，Контейнеры в сети — auto-assign IP（рекомендуется）" ;;
+          network_mismatch) preflight_option 1 "Продолжить использовать уже существующую сеть на новом сервере，Контейнеру назначить автоматически IP（рекомендуется）" ;;
         esac
-        preflight_option 2 "取消恢复"
+        preflight_option 2 "отменить восстановление"
         choice="$(preflight_choose 2 1)"
       fi
       [[ "$choice" == 1 ]] || return 1
@@ -2278,8 +2292,8 @@ preflight_resolve() {
     volume_mismatch)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "取消恢复，我先处理这个数据卷（推荐）"
-      preflight_option 2 "保留已有的数据卷，不写入迁移过来的数据"
+      preflight_option 1 "отменить восстановление，Сначала обработаю этот volume（рекомендуется）"
+      preflight_option 2 "Сохранить существующие volume，Не записывать перенесённые данные"
       choice="$(preflight_choose 2 1)"
       [[ "$choice" == 2 ]] || return 1
       preflight_decide "$decisions" '.keep_volumes = ((.keep_volumes // []) + [$v] | unique)' --arg v "$volume"
@@ -2287,14 +2301,14 @@ preflight_resolve() {
     disk_base)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "我先清理磁盘，然后重新检查（推荐）"
-      preflight_option 2 "换一个目录存放下载文件"
-      preflight_option 3 "取消恢复"
+      preflight_option 1 "сначала освобожу диск，затем проверьте снова（рекомендуется）"
+      preflight_option 2 "Выберите другой каталог для загрузки"
+      preflight_option 3 "отменить восстановление"
       choice="$(preflight_choose 3 1)"
       case "$choice" in
         2)
           local dir
-          printf '目录（例如 /data/restore）：' >&2
+          printf 'каталог（например /data/restore）：' >&2
           read -r dir </dev/tty || dir=""
           [[ "$dir" == /* ]] && preflight_decide "$decisions" '.restore_base = $d' --arg d "$dir"
           ;;
@@ -2304,8 +2318,8 @@ preflight_resolve() {
     disk_docker | disk_bind | *)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "我先清理磁盘，然后重新检查（推荐）"
-      preflight_option 2 "取消恢复"
+      preflight_option 1 "сначала освобожу диск，затем проверьте снова（рекомендуется）"
+      preflight_option 2 "отменить восстановление"
       choice="$(preflight_choose 2 1)"
       [[ "$choice" == 1 ]] || return 1
       ;;
@@ -2313,9 +2327,9 @@ preflight_resolve() {
   return 0
 }
 
-# 运行预检，交互地处理问题，直到没有需要处理的问题。
-# 返回 0 可以继续；返回 1 不能继续（失败原因已记录）。
-# PREFLIGHT_NEED_BYTES、PREFLIGHT_CONTAINERS 会被设置，供阶段结果显示。
+# выполнить предварительную проверку，интерактивная обработка проблем，Пока не останется проблем для обработки。
+# вернуться 0 можно продолжить；вернуться 1 нельзя продолжить（причина сбоя записана）。
+# PREFLIGHT_NEED_BYTES、PREFLIGHT_CONTAINERS будет установлено，для отображения в итогах этапа。
 preflight_run() {
   local plan="$1" decisions="$2" base_dir="$3"
   local result asks stops i total row interactive=0 auto="${RESTORE_AUTO_RESOLVE:-0}" round=0
@@ -2328,12 +2342,12 @@ preflight_run() {
     round=$((round + 1))
     base_dir="$(jq -r --arg d "$base_dir" '.restore_base // $d' "$decisions")"
     if ! result="$(preflight_collect "$plan" "$decisions" "$base_dir" 2>>"${DM_LOG_FILE:-/dev/null}")"; then
-      log_line "预检脚本运行失败，跳过预检"
-      warn_user "预检没能完成，直接开始迁移（问题会在迁移过程中发现并自动回滚）"
+      log_line "Сбой запуска скрипта предпроверки，пропустить префлайт"
+      warn_user "префлайт не завершён，сразу начать миграцию（Проблемы обнаружатся в процессе миграции с автоматическим откатом）"
       return 0
     fi
-    log_line "预检结果（第 ${round} 轮）：${result}"
-    # 供调用方在阶段结果中显示。
+    log_line "результат префлайта（№ ${round} раунд / цикл）：${result}"
+    # Для отображения в результате этапа вызывающей стороне。
     export PREFLIGHT_NEED_BYTES PREFLIGHT_CONTAINERS
     PREFLIGHT_NEED_BYTES="$(jq -r '.summary.need_bytes // 0' <<<"$result")"
     PREFLIGHT_CONTAINERS="$(jq -r '.summary.containers // 0' <<<"$result")"
@@ -2346,10 +2360,10 @@ preflight_run() {
     stops="$(jq -c '[.issues[] | select(.level == "stop")]' <<<"$result")"
     if [[ "$(jq 'length' <<<"$stops")" -gt 0 ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;31' '发现无法继续的问题，尚未下载或修改任何内容：')" >&2
+      printf '%s\n' "$(screen_color '1;31' 'Обнаружена проблема, мешающая продолжению，ещё ничего не скачано и не изменено：')" >&2
       while IFS=$'\t' read -r row hint; do
         printf '  ✗ %s\n' "$row" >&2
-        [[ -z "$hint" ]] || printf '    建议：%s\n' "$hint" >&2
+        [[ -z "$hint" ]] || printf '    совет：%s\n' "$hint" >&2
       done < <(jq -r '.[] | [.title, .hint] | @tsv' <<<"$stops")
       fail_reason "$(jq -r '.[0].title' <<<"$stops")" "$(jq -r '.[0].hint' <<<"$stops")"
       return 1
@@ -2361,76 +2375,76 @@ preflight_run() {
 
     if ((interactive == 0)) && [[ "$auto" != "1" ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;33' "发现 ${total} 个需要处理的问题，尚未下载或修改任何内容：")" >&2
+      printf '%s\n' "$(screen_color '1;33' "обнаружено ${total} проблем, требующих решения，ещё ничего не скачано и не изменено：")" >&2
       while IFS=$'\t' read -r row hint; do
         printf '  ! %s\n' "$row" >&2
-        [[ -z "$hint" ]] || printf '    建议：%s\n' "$hint" >&2
+        [[ -z "$hint" ]] || printf '    совет：%s\n' "$hint" >&2
       done < <(jq -r '.[] | [.title, .hint] | @tsv' <<<"$asks")
-      printf '处理后重新运行即可；也可以设置 RESTORE_AUTO_RESOLVE=1，自动采用推荐的处理方式（例如自动换一个空闲端口）。\n' >&2
+      printf 'После обработки — просто запустите снова；можно также настроить RESTORE_AUTO_RESOLVE=1，Автоматически принять рекомендуемый вариант（Например автоматически свободный порт）。\n' >&2
       fail_reason "$(jq -r '.[0].title' <<<"$asks")" \
-        "处理后重新运行；或设置 RESTORE_AUTO_RESOLVE=1 自动采用推荐做法（如自动换端口）"
+        "после обработки запустить снова；или задайте RESTORE_AUTO_RESOLVE=1 Автоматически рекомендуемый подход（например автосмена порта）"
       return 1
     fi
 
     if ((interactive == 1)) && [[ "$auto" != "1" ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;33' "发现 ${total} 个需要处理的问题（尚未下载或修改任何内容）")" >&2
+      printf '%s\n' "$(screen_color '1;33' "обнаружено ${total} проблем, требующих решения（ещё ничего не скачано и не изменено）")" >&2
     fi
     for ((i = 0; i < total; i++)); do
       if ! preflight_resolve "$(jq -c ".[$i]" <<<"$asks")" "$decisions" "$((i + 1))" "$total" \
         "$([[ "$auto" == "1" ]] && echo 1 || echo 0)"; then
         fail_reason "$(jq -r ".[$i].title" <<<"$asks")" \
-          "$([[ "$auto" == "1" ]] && echo "这个问题无法自动处理，请手动处理后重新运行" || echo "处理后重新粘贴同一个链接即可继续")"
+          "$([[ "$auto" == "1" ]] && echo "Эту проблему нельзя обработать автоматически，Обработайте вручную и запустите снова" || echo "После обработки вставьте ту же ссылку снова, чтобы продолжить")"
         return 1
       fi
     done
-    # 自动处理只做一轮：再次检查仍有问题时交给用户。
+    # Автообработка только один проход：При повторной проверке с проблемами — передать пользователю。
     if [[ "$auto" == "1" ]] && ((round >= 2)); then
       auto=0
       ((interactive == 1)) || {
-        fail_reason "自动处理后仍有问题没有解决" "查看日志了解详情"
+        fail_reason "После автообработки проблемы остались нерешёнными" "Подробности — в логе"
         return 1
       }
     fi
-    printf '\n重新检查……\n' >&2
+    printf '\nпроверить снова……\n' >&2
   done
 }
 
-# 恢复结果中列出预检时做的调整，让用户知道哪些地方和旧服务器不同。
+# В результате восстановления перечислить правки префлайта，Показать пользователю, что отличается от старого сервера。
 print_decision_summary() {
   local decisions="${1:-}"
   [[ -n "$decisions" && -s "$decisions" ]] || return 0
   jq -r '
     ([.port_map[]? | if .new_port == "" then
-        "不再对外开放：\(.container) 的端口 \(.host_port)"
-      else "端口变更：\(.container) \(.host_port) → \(.new_port)" end]) +
-    ([.skipped_reasons[]? | if .project then "⚠️ 未迁移：Compose 项目 \(.project)（\(.reason)）"
-      else "⚠️ 未迁移：容器 \(.container)（\(.reason)）" end]) +
-    ([.auto_ip[]? | "自动分配 IP：\(.container) 在网络 \(.network) 中"]) +
-    ([.auto_subnet[]? | "自动选择网段：网络 \(.)"]) +
-    ([.reuse_network[]? | "沿用新服务器已有网络：\(.)"]) +
-    ([.keep_volumes[]? | "保留已有数据卷、未写入迁移数据：\(.)"]) | .[]' "$decisions" 2>/dev/null
+        "больше не доступен снаружи：\(.container)  порт  \(.host_port)"
+      else "смена порта：\(.container) \(.host_port) → \(.new_port)" end]) +
+    ([.skipped_reasons[]? | if .project then "⚠️ не перенесено：Compose проект \(.project)（\(.reason)）"
+      else "⚠️ не перенесено：контейнер \(.container)（\(.reason)）" end]) +
+    ([.auto_ip[]? | "автоназначение IP：\(.container) в сети \(.network) "]) +
+    ([.auto_subnet[]? | "автовыбор подсети：сеть \(.)"]) +
+    ([.reuse_network[]? | "Использовать существующую сеть на новом сервере：\(.)"]) +
+    ([.keep_volumes[]? | "сохранить существующие тома данных、данные миграции не записаны：\(.)"]) | .[]' "$decisions" 2>/dev/null
   if jq -e '(.skipped_reasons // []) | any(.project)' "$decisions" >/dev/null 2>&1; then
-    printf '   处理好之后，在新服务器重新粘贴同一个链接即可补上（旧服务器的传输服务需要仍在运行）。\n'
+    printf '   после обработки，На новом сервере вставьте ту же ссылку снова — докачаете（Служба передачи на старом сервере должна ещё работать）。\n'
   fi
 }
 
-# 恢复决定：迁移前预检中用户（或 RESTORE_AUTO_RESOLVE）做出的选择，由
-# DM_RESTORE_DECISIONS 指向的 JSON 文件传给恢复脚本与单容器恢复脚本。
-# 没有这个文件时所有查询都返回“没有特别决定”，恢复按原配置进行。
+# решения восстановления：В предпроверке перед миграцией пользователь（ или  RESTORE_AUTO_RESOLVE）сделанный выбор， 
+# DM_RESTORE_DECISIONS на который указывает JSON Файл передаётся скрипту восстановления и скрипту одного контейнера。
+# Без этого файла все запросы возвращают пустой результат“нет особого решения”，Восстановление по исходной конфигурации。
 
 decisions_present() {
   [[ -n "${DM_RESTORE_DECISIONS:-}" && -s "${DM_RESTORE_DECISIONS}" ]]
 }
 
-# decision_listed 列表名 值：值是否在决定文件的某个列表里（如 skip_projects）。
+# decision_listed имя списка значение：Значение в списке, определяющем файл（например skip_projects）。
 decision_listed() {
   decisions_present || return 1
   jq -e --arg k "$1" --arg v "$2" '(.[$k] // []) | index($v) != null' \
     "$DM_RESTORE_DECISIONS" >/dev/null 2>&1
 }
 
-# 容器在某个网络中是否改为自动分配 IP（单独选择、网段改为自动或沿用已有网络时都是）。
+# Менять ли auto-assign в сети контейнера IP（выбор по отдельности、При auto-подсети или использовании существующей сети — одинаково）。
 decision_auto_ip() {
   local container="$1" network="$2"
   decisions_present || return 1
@@ -2439,7 +2453,7 @@ decision_auto_ip() {
     decision_listed auto_subnet "$network" || decision_listed reuse_network "$network"
 }
 
-# 端口映射的新宿主机端口；输出为空表示不再对外开放；没有调整时返回 1。
+# Новый порт хоста в port mapping；Пустой вывод — больше не снаружи；при отсутствии изменений возвращает 1。
 decision_port() {
   local container="$1" host_ip="$2" host_port="$3" container_port="$4" proto="$5"
   decisions_present || return 1
@@ -2457,7 +2471,210 @@ decision_port() {
   }
 }
 
-# 源端 HTTP 下载服务与对外地址探测。
+# Безопасное хранение метаданных зашифрованного пакета и состояния HTTP-раздачи.
+# Секреты (secret/iv/mac) пишутся только в файлы с правами 0600 внутри каталога 0700.
+
+dm_state_dir() {
+  local dir="${DOCKER_MIGRATE_STATE_DIR:-${HOME:-/tmp}/.docker_migrate}"
+  mkdir -p "$dir" 2>/dev/null || true
+  chmod 700 "$dir" 2>/dev/null || true
+  printf '%s\n' "$dir"
+}
+
+dm_last_package_pointer() {
+  printf '%s/last_package.path\n' "$(dm_state_dir)"
+}
+
+dm_serve_state_path() {
+  printf '%s/serve.state\n' "$(dm_state_dir)"
+}
+
+# Нормализует путь и отклоняет пустые/опасные значения. Не следует за symlink целиком
+# для несуществующих хвостов — проверяет, что итоговый путь абсолютный и без NUL.
+dm_resolve_existing_path() {
+  local raw="$1" resolved=""
+  [[ -n "$raw" && "$raw" != *$'\0'* ]] || return 1
+  if command -v realpath >/dev/null 2>&1; then
+    resolved="$(realpath -e "$raw" 2>/dev/null || true)"
+  fi
+  if [[ -z "$resolved" ]] && command -v readlink >/dev/null 2>&1; then
+    resolved="$(readlink -f "$raw" 2>/dev/null || true)"
+  fi
+  if [[ -z "$resolved" && -e "$raw" ]]; then
+    if [[ "$raw" == /* ]]; then
+      resolved="$raw"
+    else
+      resolved="$(pwd -P)/$raw"
+    fi
+  fi
+  [[ -n "$resolved" && "$resolved" == /* && -e "$resolved" ]] || return 1
+  case "$resolved" in
+    *'..'* | *$'\0'*) return 1 ;;
+  esac
+  printf '%s\n' "$resolved"
+}
+
+dm_is_regular_file() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] || {
+    # Разрешаем symlink только если конечная цель — обычный файл в безопасном пути.
+    [[ -L "$path" && -f "$path" ]] || return 1
+  }
+  return 0
+}
+
+dm_meta_path_for_archive() {
+  local archive="$1" base
+  [[ "$archive" == *.tar.gz.enc ]] || return 1
+  base="${archive%.tar.gz.enc}"
+  printf '%s.meta\n' "$base"
+}
+
+dm_plan_path_for_archive() {
+  local archive="$1"
+  [[ "$archive" == *.tar.gz.enc ]] || return 1
+  printf '%s.plan\n' "${archive%.tar.gz.enc}"
+}
+
+# Атомарная запись секретных данных: tmp рядом с целью → fsync/rename → chmod 600.
+dm_write_secret_file() {
+  local target="$1" content="$2" dir tmp
+  dir="$(dirname "$target")"
+  mkdir -p "$dir" || return 1
+  chmod 700 "$dir" 2>/dev/null || true
+  tmp="${target}.tmp.$$"
+  umask 077
+  printf '%s' "$content" >"$tmp" || {
+    rm -f "$tmp"
+    return 1
+  }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$target" || {
+    rm -f "$tmp"
+    return 1
+  }
+  chmod 600 "$target" 2>/dev/null || true
+}
+
+dm_write_package_meta() {
+  local archive_path="$1" plan_path="${2:-}" fragment="$3" meta_path content archive_name plan_name
+  archive_path="$(dm_resolve_existing_path "$archive_path")" || return 1
+  dm_is_regular_file "$archive_path" || return 1
+  [[ "$archive_path" == *.tar.gz.enc ]] || return 1
+  [[ "$fragment" == \#sha256=* ]] || return 1
+
+  meta_path="$(dm_meta_path_for_archive "$archive_path")" || return 1
+  archive_name="$(basename "$archive_path")"
+  plan_name=""
+  if [[ -n "$plan_path" && -f "$plan_path" ]]; then
+    plan_path="$(dm_resolve_existing_path "$plan_path")" || plan_path=""
+    [[ -z "$plan_path" ]] || plan_name="$(basename "$plan_path")"
+  fi
+
+  content="$(cat <<EOF
+# docker-migrate package meta v1 — содержит ключи расшифровки; права должны быть 0600
+version=1
+created_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+archive=${archive_name}
+plan=${plan_name}
+fragment=${fragment}
+EOF
+)"
+  dm_write_secret_file "$meta_path" "$content"$'\n' || return 1
+
+  # Указатель на последний пакет — только путь, без секретов.
+  dm_write_secret_file "$(dm_last_package_pointer)" "${meta_path}"$'\n' || true
+  printf '%s\n' "$meta_path"
+}
+
+dm_meta_get() {
+  local meta_file="$1" key="$2" line
+  [[ -f "$meta_file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == \#* || -z "$line" ]] && continue
+    if [[ "${line%%=*}" == "$key" && "$line" == *=* ]]; then
+      printf '%s\n' "${line#*=}"
+      return 0
+    fi
+  done <"$meta_file"
+  return 1
+}
+
+dm_load_package_meta() {
+  # Экспортирует в переменные вызывающего: DM_PKG_ARCHIVE DM_PKG_PLAN DM_PKG_FRAGMENT DM_PKG_META
+  local input="$1" meta archive_dir archive_name plan_name fragment archive_path plan_path
+  input="$(dm_resolve_existing_path "$input")" || return 1
+
+  if [[ "$input" == *.meta ]]; then
+    meta="$input"
+  elif [[ "$input" == *.tar.gz.enc ]]; then
+    meta="$(dm_meta_path_for_archive "$input")"
+    [[ -f "$meta" ]] || return 2
+  else
+    return 1
+  fi
+
+  [[ -f "$meta" ]] || return 1
+  # Метафайл должен быть недоступен «миру»; предупреждаем, если права слабее 0600.
+  if command -v stat >/dev/null 2>&1; then
+    local mode
+    mode="$(stat -c '%a' "$meta" 2>/dev/null || stat -f '%OLp' "$meta" 2>/dev/null || echo '')"
+    if [[ "$mode" =~ ^[0-9]+$ ]] && ((mode % 100 > 0 || mode % 10 > 0)); then
+      warn_user "Файл метаданных ${meta} доступен другим пользователям (режим ${mode}). Исправьте: chmod 600 \"${meta}\""
+    fi
+  fi
+
+  archive_name="$(dm_meta_get "$meta" archive)" || return 1
+  plan_name="$(dm_meta_get "$meta" plan || true)"
+  fragment="$(dm_meta_get "$meta" fragment)" || return 1
+  [[ "$fragment" == \#sha256=* ]] || return 1
+  [[ "$archive_name" == *.tar.gz.enc ]] || return 1
+  case "$archive_name" in
+    */* | *..* | *$'\0'*) return 1 ;;
+  esac
+  if [[ -n "$plan_name" ]]; then
+    case "$plan_name" in
+      */* | *..* | *$'\0'*) return 1 ;;
+    esac
+  fi
+
+  archive_dir="$(dirname "$meta")"
+  archive_path="${archive_dir}/${archive_name}"
+  [[ -f "$archive_path" ]] || return 1
+  plan_path=""
+  if [[ -n "$plan_name" && -f "${archive_dir}/${plan_name}" ]]; then
+    plan_path="${archive_dir}/${plan_name}"
+  fi
+
+  DM_PKG_META="$meta"
+  DM_PKG_ARCHIVE="$archive_path"
+  DM_PKG_PLAN="$plan_path"
+  DM_PKG_FRAGMENT="$fragment"
+  return 0
+}
+
+dm_synthetic_file_url() {
+  local archive_path="$1" fragment="$2"
+  # file:// URL для локального восстановления; фрагмент несёт параметры AEAD/HMAC.
+  printf 'file://%s%s\n' "$archive_path" "$fragment"
+}
+
+dm_print_package_ready() {
+  local archive_path="$1" meta_path="$2" plan_path="${3:-}"
+  printf '\n'
+  printf '%s\n' '━━━━━━━━━━ Пакет миграции готов ━━━━━━━━━━'
+  printf 'Зашифрованный архив:\n  %s\n' "$archive_path"
+  printf 'Метаданные (ключи, храните так же секретно):\n  %s\n' "$meta_path"
+  if [[ -n "$plan_path" && -f "$plan_path" ]]; then
+    printf 'План миграции (для префлайта):\n  %s\n' "$plan_path"
+  fi
+  printf '\nСервер раздачи НЕ запущен.\n'
+  printf 'Чтобы раздать пакет по сети: запустите скрипт снова → пункт «Запустить сервер раздачи».\n'
+  printf 'Офлайн-восстановление: пункт «Восстановление из архива (офлайн)» и укажите путь к .enc или .meta.\n'
+  printf '%s\n' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
+}
+
+# исходная сторона HTTP Служба загрузки и проверка внешнего адреса。
 
 http_log_event() {
   local message="$1"
@@ -2467,13 +2684,13 @@ http_log_event() {
 
 print_http_diagnostics() {
   local log_file="${1:-}"
-  printf 'HTTP 服务诊断（最后 20 行）：\n' >&2
+  printf 'HTTP диагностика сервиса（в конце / последний 20 стр.）：\n' >&2
   if [[ -n "$log_file" && -s "$log_file" ]]; then
     tail -n 20 "$log_file" >&2 || true
   else
-    printf 'HTTP 服务未提供额外日志。\n' >&2
+    printf 'HTTP Сервис не предоставляет дополнительных логов。\n' >&2
   fi
-  [[ -z "$log_file" ]] || printf '完整日志：%s\n' "$log_file" >&2
+  [[ -z "$log_file" ]] || printf 'полный журнал：%s\n' "$log_file" >&2
 }
 
 print_http_diagnostics_once() {
@@ -2546,7 +2763,7 @@ get_public_ipv6() {
   return 1
 }
 
-# URL 中的 IPv6 地址必须加方括号，否则端口会被当成地址的一部分。
+# URL  в  IPv6 Адрес должен быть в квадратных скобках，Иначе порт попадёт в часть адреса。
 url_host() {
   local host="$1"
   if [[ "$host" == *:* && "$host" != \[* ]]; then
@@ -2568,12 +2785,12 @@ pick_advertise_url() {
       host="$via_route"
     fi
     [[ -z "$host" ]] && host="$(get_public_ip_external || true)"
-    # 纯 IPv6 服务器没有可用的 IPv4 地址。
+    # чистый IPv6 На сервере нет доступного IPv4 адрес。
     [[ -z "$host" ]] && host="$(get_public_ipv6 || true)"
     [[ -z "$host" ]] && host="$(ip -4 -o addr show 2>/dev/null | awk '!/ lo| docker| veth| br-| kube/ {print $4}' | cut -d/ -f1 | head -n1 || true)"
     if [[ -z "$host" ]]; then
       host="127.0.0.1"
-      YEL "[WARN] 无法探测本机对外地址，链接暂用 127.0.0.1，新服务器无法访问；请用 ADVERTISE_HOST=公网IP或域名 重新运行。" >&2
+      YEL "[WARN] Не удалось определить внешний адрес этой машины，ссылка временная 127.0.0.1，Новый сервер недоступен；используйте ADVERTISE_HOST=публичная сетьIPили доменное имя запустить снова。" >&2
     fi
   fi
   echo "http://$(url_host "$host"):${port}"
@@ -2602,11 +2819,11 @@ pick_free_port() {
   echo "${1:-8080}"
 }
 
-# 源端数据采集：共享挂载检测、卷与目录归档、停机与可写层快照。
+# сбор данных на исходной стороне：обнаружение общего монтирования、архивация томов и каталогов、Остановка и снимок writable layer。
 
 compose_env_file_refs() {
   # Best-effort fallback parser for common Compose env_file scalar/list/long syntax.
-  # 正常情况下恢复使用 `docker compose config` 生成的已解析配置。
+  # В норме восстановление использует `docker compose config` Сформированная разобранная конфигурация。
   awk '
     function trim(v) {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
@@ -2665,7 +2882,7 @@ collect_shared_running_containers() {
       [[ -n "$source" ]] && selected_volumes["$source"]=1
     done < <(jq -r '.[0].Mounts[]? | select(.Type == "volume") | .Name' <<<"$inspect")
     while IFS= read -r source; do
-      # 系统路径不迁移数据，共享它们的容器（如都挂载 /etc/localtime）无需停机。
+      # Системные пути — данные не переносятся，Контейнеры, которые ими пользуются（если всё смонтировано /etc/localtime）без остановки сервиса。
       if [[ -n "$source" ]] && ! bind_path_is_system "$source"; then
         selected_binds+=("$(bind_resolve_source "$source")")
       fi
@@ -2706,7 +2923,7 @@ collect_shared_running_containers() {
   done < <(docker ps --format '{{.ID}}\t{{.Names}}')
 }
 
-# 估算数据卷大小（字节），用于显示进度百分比；无法读取挂载点时输出 0。
+# Оценить размер volume（байт），Для отображения процента прогресса；При невозможности прочитать точку mount — вывести 0。
 volume_size_bytes() {
   local mountpoint
   mountpoint="$(docker volume inspect -f '{{.Mountpoint}}' "$1" 2>/dev/null || true)"
@@ -2721,7 +2938,7 @@ path_size_bytes() {
   du -sk "$1" 2>/dev/null | awk '{ printf "%.0f\n", $1 * 1024 } END { if (NR == 0) print 0 }'
 }
 
-# count_file 非空时统计打包的原始字节数，供进度显示使用。
+# count_file Если не пусто — считать исходные байты упаковки，Для отображения прогресса。
 archive_volume_to_gzip() {
   local volume="$1" output="$2" count_file="${3:-/dev/null}" rc=0
   rm -f -- "$output"
@@ -2755,36 +2972,36 @@ docker_stop_batch_verified() {
   local name running stop_rc=0 verify_rc=0
   (($# > 0)) || return 0
 
-  DM_PROGRESS_HINT="容器正在处理退出信号，最长等待约 10 秒后会被强制停止" \
+  DM_PROGRESS_HINT="Контейнер обрабатывает сигнал завершения，максимальное ожидание около 10 через сек. будет принудительно остановлен" \
     run_with_activity "$label" dm_quiet docker stop "$@" || stop_rc=$?
-  # Docker CLI 的聚合退出码无法指出具体失败项；以 daemon 的最终状态为准，
-  # 同时逐个确认，避免部分停止后误以为已经取得一致性快照。
+  # Docker CLI Агрегированный код выхода не указывает конкретный сбой；с помощью / по daemon За окончательное состояние брать，
+  # одновременно подтверждать по одному，Избегать ощущения, что после частичной остановки уже есть согласованный снимок。
   for name in "$@"; do
     if ! running="$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)"; then
-      log_line "停机后无法确认容器状态：$name"
+      log_line "После остановки нельзя подтвердить состояние контейнеров：$name"
       verify_rc=1
     elif [[ "$running" != "false" ]]; then
-      log_line "容器仍在运行：$name"
+      log_line "контейнер всё ещё работает：$name"
       verify_rc=1
     fi
   done
   ((verify_rc == 0)) || return 1
   if ((stop_rc != 0)); then
-    log_line "docker stop 返回异常，但已逐个确认所有目标容器停止"
+    log_line "docker stop вернулась ошибка，Но по одному подтверждено, что все целевые контейнеры остановлены"
   fi
   return 0
 }
 
-# 保存镜像到 images.tar，按镜像层总大小显示进度。
+# сохранить образ в images.tar，Прогресс по суммарному размеру слоёв образа。
 progress_docker_save() {
   local outfile="$1" total="$2"
   shift 2
-  DM_PROGRESS_HINT="镜像较大时需要几分钟，请耐心等待" \
-    run_with_progress "保存镜像" "$outfile" "$total" \
+  DM_PROGRESS_HINT="большой образ может качаться несколько минут，пожалуйста, подождите" \
+    run_with_progress "сохранение образов" "$outfile" "$total" \
     progress_capture_stdout "$outfile" dm_logged "$@"
 }
 
-# 镜像大小之和，作为 docker save 输出大小的估算值。
+# сумма размеров образов，как / в качестве docker save Оценка размера вывода。
 images_total_bytes() {
   (($# > 0)) || {
     echo 0
@@ -2804,9 +3021,9 @@ snapshot_container_image() {
   local -a commit_args=(docker commit)
 
   original_image="$(jq -r '.[0].Config.Image' "$metadata_file")"
-  # 这里必须读取临近 commit 的实时状态；--no-stop 模式下容器可能在元数据采集后启动。
+  # Здесь нужно читать соседние commit текущее состояние в реальном времени；--no-stop В этом режиме контейнер может стартовать после сбора метаданных。
   running="$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null || echo false)"
-  # 用户选择不停机时不偷偷暂停业务；这种模式本身已明确提示快照可能不一致。
+  # При выборе без остановки не останавливать сервисы тихо；В этом режиме уже явно предупреждают, что снимок может быть несогласованным。
   [[ "$running" != "true" ]] || commit_args+=(--pause=false)
   if ! dm_quiet "${commit_args[@]}" "$container_id" "$snapshot_image"; then
     return 1
@@ -2828,8 +3045,8 @@ snapshot_container_image() {
   mv "$tmp" "$metadata_file"
 }
 
-# docker diff 中是否有值得迁移的可写层改动。只列出因子项变化而被标记为
-# C 的父目录、以及运行时临时目录，都不算改动。无法判断时保守地返回“有改动”。
+# docker diff Есть ли в writable layer изменения, стоящие миграции。Перечислить только помеченные из‑за изменения подпункта
+# C родительский каталог、А также временные каталоги runtime，не считаются изменениями。При невозможности определить — вернуть консервативно“есть изменения”。
 container_writable_layer_changed() {
   local container_id="$1" diff_output
   diff_output="$(docker diff "$container_id" 2>/dev/null)" || return 0
@@ -2854,10 +3071,10 @@ container_writable_layer_changed() {
   ' <<<"$diff_output"
 }
 
-# 输出需要为容器创建可写层快照的原因；无需快照时输出为空。默认只在可写层
-# 确有改动、或原镜像标签已指向别的版本时快照，其余容器保留原镜像名，便于
-# 之后用 docker pull / compose pull / watchtower 正常升级。
-# DOCKER_MIGRATE_SNAPSHOT=always 恢复旧行为；never 放弃可写层改动。
+# Вывести причину, по которой для контейнера нужен снимок writable layer；Без снимка — пустой вывод。По умолчанию только writable layer
+# действительно есть изменения、Или когда тег исходного образа указывает на другую версию — снимок，Остальные контейнеры сохраняют прежние имена образов，для удобства
+# затем использовать docker pull / compose pull / watchtower обычное обновление。
+# DOCKER_MIGRATE_SNAPSHOT=always восстановить прежнее поведение；never Отказаться от изменений writable layer。
 container_snapshot_reason() {
   local container_id="$1" metadata_file="$2" mode="${DOCKER_MIGRATE_SNAPSHOT:-auto}"
   local original_image container_image_id tag_id
@@ -2865,7 +3082,7 @@ container_snapshot_reason() {
   container_image_id="$(jq -r '.[0].Image // empty' "$metadata_file")"
   tag_id="$(docker image inspect -f '{{.Id}}' "$original_image" 2>/dev/null || true)"
   if [[ -z "$tag_id" || "$tag_id" != "$container_image_id" ]]; then
-    printf '原镜像标签已不存在或指向其他版本\n'
+    printf 'Исходный тег образа отсутствует или указывает на другую версию\n'
     return 0
   fi
   case "$mode" in
@@ -2876,7 +3093,7 @@ container_snapshot_reason() {
     never) return 0 ;;
   esac
   if container_writable_layer_changed "$container_id"; then
-    printf '可写层有改动\n'
+    printf 'есть изменения в RW-слое\n'
   fi
 }
 
@@ -2898,8 +3115,8 @@ cleanup_snapshot_images() {
     if dm_quiet docker image rm "$image"; then
       continue
     fi
-    # rm 失败后，只有在 Docker daemon 可用且明确查不到镜像时才视为已清理；
-    # daemon/权限异常必须保留记录，供退出清理重试并反映在最终结果中。
+    # rm после сбоя，только когда Docker daemon Считать очищенным только если доступен и образ явно не найден；
+    # daemon/Аномалии прав доступа обязательно фиксировать в записи，Для повторной очистки при выходе и отражения в итоговом результате。
     if docker info >/dev/null 2>&1 &&
       ! docker image inspect "$image" >/dev/null 2>&1; then
       continue
@@ -2911,8 +3128,355 @@ cleanup_snapshot_images() {
   return "$rc"
 }
 
+# Управление HTTP-раздачей пакета миграции (отдельные пункты меню).
+# ИБ: только python3 (allowlist путей + секретный токен в URL).
+# netcat-fallback отключён — он отдавал файл без секретного пути.
+
+serve_state_write() {
+  local pid="$1" port="$2" token="$3" archive="$4" plan="${5:-}" url="$6" root="$7" log_file="$8"
+  local content
+  content="$(cat <<EOF
+version=1
+pid=${pid}
+port=${port}
+token=${token}
+archive=${archive}
+plan=${plan}
+root=${root}
+log=${log_file}
+url=${url}
+started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+EOF
+)"
+  dm_write_secret_file "$(dm_serve_state_path)" "$content"$'\n'
+}
+
+serve_state_get() {
+  local key="$1" file
+  file="$(dm_serve_state_path)"
+  [[ -f "$file" ]] || return 1
+  dm_meta_get "$file" "$key"
+}
+
+serve_pid_is_ours() {
+  local pid="$1" cmdline=""
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r "/proc/${pid}/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null || true)"
+    # Маркер нашего python HTTP-сервера / busybox httpd из этого инструмента.
+    [[ "$cmdline" == *'docker_migrate_http_serve'* || "$cmdline" == *'busybox httpd'* || "$cmdline" == *'httpd'* ]] && return 0
+    # Python -c/heredoc часто выглядит как "python3 - PORT TOKEN ..."
+    [[ "$cmdline" == *python* && "$cmdline" == *" ${pid} "* ]] && return 0
+    [[ "$cmdline" == *python3* ]] && return 0
+  fi
+  # Без /proc (macOS и т.п.) — доверяем PID только если процесс жив и порт совпадает.
+  return 0
+}
+
+serve_is_running() {
+  local pid
+  pid="$(serve_state_get pid 2>/dev/null || true)"
+  [[ -n "$pid" ]] || return 1
+  serve_pid_is_ours "$pid"
+}
+
+start_package_http_server() {
+  # Требует: TRANSFER_PATH TRANSFER_NAME TRANSFER_FRAGMENT PORT
+  # Опционально: PLAN_PATH PLAN_NAME BUNDLE_ROOT
+  # Результат: SHPID FINAL_URL SECRET_TOKEN HTTP_LOG HTTP_WAS_STARTED
+  local backend=""
+  SECRET_TOKEN="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+  [[ ${#SECRET_TOKEN} -ge 16 ]] || {
+    error_user "Не удалось сгенерировать секретный токен раздачи" "Проверьте /dev/urandom"
+    return 1
+  }
+  BASE_URL="$(pick_advertise_url "$PORT")"
+  FINAL_URL=""
+  SHPID=""
+  BUNDLE_ROOT="${BUNDLE_ROOT:-$(dirname "$TRANSFER_PATH")}"
+  HTTP_LOG="${BUNDLE_ROOT}/http_server_$(date +%s).log"
+  : >"$HTTP_LOG"
+  chmod 600 "$HTTP_LOG" 2>/dev/null || true
+  log_line "Журнал HTTP-раздачи: ${HTTP_LOG}"
+
+  cd "${BUNDLE_ROOT}" || return 1
+  TRANSFER_SIZE="$(stat -c%s "$TRANSFER_PATH" 2>/dev/null || stat -f%z "$TRANSFER_PATH" 2>/dev/null || echo 0)"
+
+  if command -v python3 >/dev/null 2>&1; then
+    backend=python3
+    http_log_event "старт backend=python3 port=${PORT} file=${TRANSFER_NAME} size=${TRANSFER_SIZE}"
+    # sys.argv[0] помечаем маркером для проверки PID при остановке.
+    python3 - "$PORT" "$SECRET_TOKEN" "$TRANSFER_NAME" "${PLAN_PATH:+$PLAN_NAME}" <<'PY' >>"${HTTP_LOG}" 2>&1 &
+import http.server
+import os
+import sys
+from socketserver import ThreadingTCPServer
+import socket
+
+# Маркер процесса: docker_migrate_http_serve
+sys.argv[0] = "docker_migrate_http_serve"
+
+port = int(sys.argv[1])
+secret = sys.argv[2]
+fname = sys.argv[3]
+plan_name = sys.argv[4] if len(sys.argv) > 4 else ""
+allowed = {"/" + secret + "/" + fname: fname}
+if plan_name:
+    allowed["/" + secret + "/" + plan_name] = plan_name
+root = os.getcwd()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        name = allowed.get(path)
+        if not name:
+            self.send_response(404)
+            self.end_headers()
+            return
+        fpath = os.path.join(root, name)
+        root_real = os.path.realpath(root)
+        try:
+            real = os.path.realpath(fpath)
+        except OSError:
+            self.send_response(404)
+            self.end_headers()
+            return
+        # Запрет path escape через symlink/.. вне каталога раздачи.
+        if real != root_real and not real.startswith(root_real + os.sep):
+            self.send_response(404)
+            self.end_headers()
+            return
+        if not os.path.isfile(real):
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            st = os.stat(real)
+        except FileNotFoundError:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("Content-Disposition", 'attachment; filename="' + name + '"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        with open(real, "rb") as f:
+            while True:
+                chunk = f.read(64 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def log_message(self, format, *args):
+        message = format % args
+        message = message.replace(secret, "<token>")
+        sys.stderr.write(
+            "%s client=%s %s\n"
+            % (self.log_date_time_string(), self.client_address[0], message)
+        )
+        sys.stderr.flush()
+
+
+class Server(ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except (AttributeError, OSError):
+                pass
+        super().server_bind()
+
+
+try:
+    Server.address_family = socket.AF_INET6
+    httpd = Server(("::", port), Handler)
+except OSError:
+    Server.address_family = socket.AF_INET
+    httpd = Server(("", port), Handler)
+
+with httpd:
+    httpd.serve_forever()
+PY
+    SHPID=$!
+    FINAL_URL="${BASE_URL}/${SECRET_TOKEN}/${TRANSFER_NAME}${TRANSFER_FRAGMENT}"
+
+  elif command -v busybox >/dev/null 2>&1; then
+    backend=busybox
+    http_log_event "старт backend=busybox-httpd port=${PORT} file=${TRANSFER_NAME} size=${TRANSFER_SIZE}"
+    BUSYBOX_WEB="${BUNDLE_ROOT}/_bb_http_serve"
+    rm -rf "$BUSYBOX_WEB"
+    mkdir -p "$BUSYBOX_WEB/$SECRET_TOKEN"
+    chmod 700 "$BUSYBOX_WEB" "$BUSYBOX_WEB/$SECRET_TOKEN" 2>/dev/null || true
+    printf 'Not found\n' >"$BUSYBOX_WEB/index.html"
+    # Копируем, а не symlink наружу каталога раздачи — меньше риск path escape.
+    cp -f "$TRANSFER_PATH" "$BUSYBOX_WEB/$SECRET_TOKEN/$TRANSFER_NAME"
+    chmod 600 "$BUSYBOX_WEB/$SECRET_TOKEN/$TRANSFER_NAME" 2>/dev/null || true
+    if [[ -n "${PLAN_PATH:-}" && -f "${PLAN_PATH}" ]]; then
+      cp -f "$PLAN_PATH" "$BUSYBOX_WEB/$SECRET_TOKEN/$PLAN_NAME"
+      chmod 600 "$BUSYBOX_WEB/$SECRET_TOKEN/$PLAN_NAME" 2>/dev/null || true
+    fi
+    busybox httpd -f -p "$PORT" -h "$BUSYBOX_WEB" >>"${HTTP_LOG}" 2>&1 &
+    SHPID=$!
+    FINAL_URL="${BASE_URL}/${SECRET_TOKEN}/${TRANSFER_NAME}${TRANSFER_FRAGMENT}"
+  else
+    error_user "Нет безопасного HTTP-сервера (нужен python3 или busybox httpd)" \
+      "Установите python3. Раздача через netcat отключена по соображениям безопасности"
+    return 1
+  fi
+
+  sleep 1
+  if ! kill -0 "$SHPID" 2>/dev/null; then
+    error_user "Не удалось запустить сервер раздачи (порт ${PORT})" \
+      "Смените порт или смотрите журнал: ${HTTP_LOG}"
+    print_http_diagnostics_once "$HTTP_LOG"
+    return 1
+  fi
+
+  HTTP_WAS_STARTED=1
+  serve_state_write "$SHPID" "$PORT" "$SECRET_TOKEN" "$TRANSFER_PATH" \
+    "${PLAN_PATH:-}" "$FINAL_URL" "$BUNDLE_ROOT" "$HTTP_LOG" || {
+    warn_user "Сервер запущен, но не удалось сохранить serve.state — остановите процесс вручную: kill ${SHPID}"
+  }
+  detail "HTTP backend=${backend} pid=${SHPID} port=${PORT}"
+  return 0
+}
+
+serve_start_main() {
+  local input="${1:-}" meta_hint port_in
+  show_banner
+  if serve_is_running; then
+    error_user "Сервер раздачи уже запущен (PID $(serve_state_get pid))" \
+      "Сначала остановите его пунктом меню «Остановить сервер раздачи»"
+    exit 1
+  fi
+
+  if [[ -z "$input" ]]; then
+    meta_hint="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
+    if [[ -n "$meta_hint" && -f "$meta_hint" ]]; then
+      printf 'Последний пакет: %s\n' "$meta_hint"
+      read -rp "Путь к .enc/.meta [Enter = последний]: " input || true
+      input="${input:-$meta_hint}"
+    else
+      read -rp "Путь к зашифрованному архиву (.enc) или .meta: " input || true
+    fi
+  fi
+  [[ -n "$input" ]] || {
+    error_user "Путь к пакету не указан"
+    exit 1
+  }
+
+  if ! dm_load_package_meta "$input"; then
+    error_user "Не удалось загрузить метаданные пакета" \
+      "Укажите .enc рядом с одноимённым .meta (создаётся при резервном копировании)"
+    exit 1
+  fi
+
+  TRANSFER_PATH="$DM_PKG_ARCHIVE"
+  TRANSFER_NAME="$(basename "$TRANSFER_PATH")"
+  TRANSFER_FRAGMENT="$DM_PKG_FRAGMENT"
+  PLAN_PATH="${DM_PKG_PLAN:-}"
+  PLAN_NAME=""
+  [[ -z "$PLAN_PATH" ]] || PLAN_NAME="$(basename "$PLAN_PATH")"
+  BUNDLE_ROOT="$(dirname "$TRANSFER_PATH")"
+
+  DEFAULT_PORT="${PORT:-8080}"
+  PORT="$(pick_free_port "$DEFAULT_PORT")"
+  if [[ -t 0 ]]; then
+    read -rp "Порт сервера раздачи [Enter=${PORT}]: " port_in || true
+    if [[ -n "${port_in:-}" ]]; then
+      if [[ "$port_in" =~ ^[0-9]+$ ]] && ((port_in >= 1 && port_in <= 65535)); then
+        NEW_PORT="$(pick_free_port "$port_in")"
+        if [[ "$NEW_PORT" != "$port_in" ]]; then
+          warn_user "Порт ${port_in} занят, используем ${NEW_PORT}"
+        fi
+        PORT="$NEW_PORT"
+      else
+        warn_user "Некорректный порт, остаётся ${PORT}"
+      fi
+    fi
+  fi
+
+  need_bin_for_serve || exit 1
+  if ! start_package_http_server; then
+    exit 1
+  fi
+
+  # Демонизируем: не ждём Enter и не убиваем сервер при выходе.
+  disown "$SHPID" 2>/dev/null || true
+  print_transfer_instructions "$FINAL_URL" daemon "$SHPID"
+  OK "Сервер раздачи запущен (PID ${SHPID}). Остановка — отдельным пунктом меню."
+  exit 0
+}
+
+need_bin_for_serve() {
+  if command -v python3 >/dev/null 2>&1 || command -v busybox >/dev/null 2>&1; then
+    return 0
+  fi
+  error_user "Для раздачи нужен python3 (рекомендуется) или busybox" "Установите python3 и повторите"
+  return 1
+}
+
+serve_stop_main() {
+  local pid port url file rc=0
+  file="$(dm_serve_state_path)"
+  if [[ ! -f "$file" ]]; then
+    YEL "Сервер раздачи не запущен (нет файла состояния)."
+    exit 0
+  fi
+  pid="$(serve_state_get pid || true)"
+  port="$(serve_state_get port || true)"
+  url="$(serve_state_get url || true)"
+
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    YEL "Процесс раздачи уже не работает. Очищаю состояние."
+    rm -f "$file"
+    rm -rf "$(serve_state_get root 2>/dev/null)/_bb_http_serve" 2>/dev/null || true
+    exit 0
+  fi
+
+  if ! serve_pid_is_ours "$pid"; then
+    error_user "PID ${pid} не похож на сервер раздачи docker_migrate" \
+      "Остановите процесс вручную после проверки: ps -p ${pid} -o args="
+    exit 1
+  fi
+
+  if kill -TERM "$pid" 2>/dev/null; then
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || rc=1
+    fi
+  else
+    rc=1
+  fi
+
+  rm -rf "$(serve_state_get root 2>/dev/null)/_bb_http_serve" 2>/dev/null || true
+  rm -f "$file"
+  if ((rc == 0)); then
+    OK "Сервер раздачи остановлен (был PID ${pid}${port:+, порт ${port}})."
+    [[ -z "$url" ]] || detail "Ссылка больше недействительна"
+  else
+    error_user "Не удалось полностью остановить процесс ${pid}" "Проверьте вручную: ps -p ${pid}"
+    exit 1
+  fi
+  exit 0
+}
+
 #####################################
-# 生成单容器恢复脚本
+# генерация скрипта восстановления одного контейнера
 #####################################
 write_run_script() {
   local name="$1"
@@ -2925,18 +3489,18 @@ umask 077
 BUNDLE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 META="${BUNDLE_DIR}/meta/__NAME__.inspect.json"
 
-# 运行日志：主脚本与生成的恢复脚本共用。
+# журнал выполнения：общий для главного скрипта и сгенерированного restore。
 #
-# 屏幕只显示阶段、进度、警告和最终结果；每一步的细节、执行的命令及其完整
-# 输出都写进日志文件。成功后日志自动删除，失败时保留并在结果中给出路径，
-# 方便用户反馈。子脚本（restore.sh、单容器恢复脚本）通过环境变量沿用父进程
-# 的日志文件，由创建日志的进程负责收尾。
+# на экране показываются только этапы、прогресс、предупреждения и итоговый результат；детали каждого шага、Выполняемая команда и её полный
+# Весь вывод пишется в лог-файл。После успеха лог удаляется автоматически，При сбое сохранить и указать путь в результате，
+# удобно для обратной связи пользователя。дочерний скрипт（restore.sh、скрипт восстановления одного контейнера）Наследовать от родителя через переменные окружения
+# файл журнала，Завершение — у процесса, создавшего лог。
 #
-# DOCKER_MIGRATE_VERBOSE=1（或 --verbose）时，细节同时显示在屏幕上。
-# DOCKER_MIGRATE_LOG_DIR 可指定日志目录，默认 ~/docker_migrate_logs。
+# DOCKER_MIGRATE_VERBOSE=1（ или  --verbose） время ，Детали одновременно выводятся на экран。
+# DOCKER_MIGRATE_LOG_DIR можно указать каталог журнала，по умолчанию ~/docker_migrate_logs。
 
-# 写入日志前隐藏敏感信息：迁移链接中的密钥，以及 -e/--env 传入或形如
-# *PASSWORD=*、*TOKEN=* 的环境变量值（容器配置里常有数据库密码）。
+# Скрыть чувствительные данные перед записью в лог：Ключ в ссылке миграции，а также -e/--env переданный или вида
+# *PASSWORD=*、*TOKEN=* значения переменных окружения（В конфиге контейнера часто пароль БД）。
 log_redact() {
   sed -E \
     -e 's/((secret|iv|mac)=)[0-9A-Fa-f]+/\1***/g' \
@@ -2949,13 +3513,13 @@ log_timestamp() {
   date '+%H:%M:%S'
 }
 
-# 追加一行到日志（不显示在屏幕上）。
+# добавить строку в журнал（не показывать на экране）。
 log_line() {
   [[ -n "${DM_LOG_FILE:-}" ]] || return 0
   printf '[%s] %s\n' "$(log_timestamp)" "$*" | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 细节信息：总是写入日志，--verbose 时也显示在屏幕上。
+# детальная информация：всегда писать в журнал，--verbose Также показывать на экране。
 detail() {
   log_line "$*"
   if [[ "${DOCKER_MIGRATE_VERBOSE:-0}" == "1" ]]; then
@@ -2964,8 +3528,8 @@ detail() {
   fi
 }
 
-# 运行命令，把标准输出与错误输出都记进日志而不是丢弃；没有日志时保持静默。
-# 命令失败时记录退出码，失败原因因此有据可查。
+# выполнение команды，Записывать stdout и stderr в лог, а не отбрасывать；Без лога — тишина。
+# При сбое команды записать код выхода，Причина сбоя таким образом задокументирована。
 dm_quiet() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -2974,11 +3538,11 @@ dm_quiet() {
   fi
   log_line "\$ $*"
   "$@" >>"$DM_LOG_FILE" 2>&1 || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 只把错误输出记进日志，标准输出照常返回给调用方（用于需要捕获输出的命令）。
+# В лог записывать только stderr，stdout возвращается вызывающей стороне как обычно（Для команд, где нужно перехватить вывод）。
 dm_logged() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -2987,35 +3551,35 @@ dm_logged() {
   fi
   log_line "\$ $*"
   "$@" 2>>"$DM_LOG_FILE" || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 日志开头的环境信息：反馈问题时最常需要的版本与资源情况。
+# Сведения об окружении в начале лога：Версия и ресурсы, чаще всего нужные при обращении в поддержку。
 log_environment() {
   local kind="$1"
   shift
   printf '===== Docker Migrate %s · %s · %s =====\n' "${SCRIPT_VERSION:-unknown}" "$kind" "$(date '+%Y-%m-%d %H:%M:%S %z')"
-  printf '参数：%s\n' "$*"
-  printf '系统：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
+  printf 'параметр：%s\n' "$*"
+  printf 'система：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
   if [[ -r /etc/os-release ]]; then
-    printf '发行版：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
+    printf 'дистрибутив：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
   fi
   printf 'bash：%s\n' "${BASH_VERSION:-unknown}"
-  printf '用户：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
+  printf 'пользователь：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
   printf 'Docker：%s\n' "$(docker version --format 'client {{.Client.Version}} / server {{.Server.Version}}' 2>&1 | head -n1)"
-  printf 'Docker 存储：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
-  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo '未安装'; } | head -n1)"
-  printf '工具：jq %s · python3 %s · openssl %s\n' \
-    "$(jq --version 2>/dev/null || echo '未安装')" \
+  printf 'Docker хранилище：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
+  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo 'не установлено'; } | head -n1)"
+  printf 'утилита：jq %s · python3 %s · openssl %s\n' \
+    "$(jq --version 2>/dev/null || echo 'не установлено')" \
     "$(python3 --version 2>/dev/null | awk '{print $2}' || true)" \
     "$(openssl version 2>/dev/null | awk '{print $2}' || true)"
-  printf '磁盘：\n'
+  printf 'диск：\n'
   df -h "$PWD" "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /)" 2>/dev/null | sed 's/^/  /' || true
   printf '%s\n' '=================================================='
 }
 
-# 创建日志文件；子进程已从父进程继承日志时直接沿用。
+# создать файл журнала；Если дочерний процесс унаследовал лог от родителя — использовать его。
 log_init() {
   local kind="$1" dir
   shift
@@ -3044,11 +3608,11 @@ log_init() {
   log_environment "$kind" "$@" 2>&1 | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 创建日志的进程在结束时调用：成功则删除日志及附属文件，失败则保留。
+# Процесс, создавший лог, вызывает при завершении：При успехе удалить лог и связанные файлы，при сбое сохранить。
 log_finish() {
   local success="$1"
   [[ -n "${DM_LOG_FILE:-}" && "${DM_LOG_OWNER:-}" == "$$" ]] || return 0
-  # DOCKER_MIGRATE_KEEP_LOG=1 时成功也保留日志，便于排查或测试。
+  # DOCKER_MIGRATE_KEEP_LOG=1 При успехе лог тоже сохранять，удобно для отладки и тестирования。
   [[ "${DOCKER_MIGRATE_KEEP_LOG:-0}" != "1" ]] || success=0
   if [[ "$success" == "1" ]]; then
     rm -f "$DM_LOG_FILE" "${DM_REASON_FILE:-}" "${DM_WARN_FILE:-}" "${DM_TIMING_FILE:-}" 2>/dev/null || true
@@ -3058,27 +3622,27 @@ log_finish() {
   fi
 }
 
-# 记录本次失败的原因与建议；只保留第一条，它通常就是根因。
+# Записать причину сбоя и рекомендации；сохранять только первую，обычно это и есть корневая причина。
 fail_reason() {
   local reason="$1" hint="${2:-}"
-  log_line "失败原因：${reason}${hint:+（建议：${hint}）}"
+  log_line "причина сбоя：${reason}${hint:+（совет：${hint}）}"
   [[ -n "${DM_REASON_FILE:-}" ]] || return 0
   if [[ ! -s "$DM_REASON_FILE" ]]; then
     printf '%s\t%s\n' "$reason" "$hint" >"$DM_REASON_FILE" 2>/dev/null || true
   fi
 }
 
-# 读取已记录的失败原因，输出“原因<TAB>建议”。
+# Прочитать зафиксированную причину сбоя，вывод“причина<TAB>совет”。
 fail_reason_read() {
   [[ -n "${DM_REASON_FILE:-}" && -s "$DM_REASON_FILE" ]] || return 1
   head -n1 "$DM_REASON_FILE"
 }
 
-# 屏幕输出：分阶段显示整体进度。主脚本与生成的恢复脚本共用。
+# вывод на экран：Поэтапный показ общего прогресса。общий для главного скрипта и сгенерированного restore。
 #
-# 每个阶段在屏幕上只占一行：进行中时由进度显示原地刷新这一行，完成后
-# 替换为“✓ 结果 · 耗时”。警告单独占一行并汇总到最终结果；细节只写日志。
-# 阶段信息通过环境变量传给子脚本，让它们的进度行带上同一个阶段前缀。
+# Каждый этап — одна строка на экране：Во время работы прогресс обновляет эту строку на месте，после завершения
+# заменить на“✓ результат · длительность”。Предупреждения отдельной строкой и в итоговом результате；детали только в журнал。
+# Информация этапа передаётся дочерним скриптам через переменные окружения，Чтобы строки прогресса имели общий префикс этапа。
 
 screen_is_tty() {
   [[ -t 2 ]]
@@ -3099,17 +3663,17 @@ screen_color() {
   fi
 }
 
-# 当前阶段的前缀，例如“[5/7] 保存镜像”；不在任何阶段内时为空。
+# префикс текущего этапа，например“[5/7] сохранение образов”；Пусто, если не внутри какого-либо этапа。
 stage_prefix() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   printf '[%s/%s] %s' "${DM_STAGE_NUM:-?}" "${DM_STAGE_TOTAL:-?}" "$DM_STAGE_TITLE"
 }
 
-# 进度行开头：阶段前缀加上正在处理的对象。
+# начало строки прогресса：Префикс этапа плюс обрабатываемый объект。
 stage_label() {
   local label="${1:-}" prefix
   prefix="$(stage_prefix)"
-  # 子步骤与阶段同名时不重复显示。
+  # Если подшаг совпадает с этапом — не дублировать название。
   [[ "$label" != "${DM_STAGE_TITLE:-}" ]] || label=""
   if [[ -n "$prefix" && -n "$label" ]]; then
     printf '%s · %s' "$prefix" "$label"
@@ -3132,7 +3696,7 @@ stage_begin() {
   fi
 }
 
-# 阶段内需要提问或列出菜单时，先把阶段标题固定成一整行。
+# Внутри этапа — вопросы или меню，Сначала зафиксировать заголовок этапа целиком в строке。
 stage_hold() {
   screen_is_tty || return 0
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
@@ -3150,7 +3714,7 @@ stage_end() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "完成：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
+  log_line "готово：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
   screen_clear_line
   printf '%s %s %s%s\n' "$(stage_prefix)" "$(screen_color '1;32' '✓')" \
     "${summary:+${summary} · }" "$(format_elapsed "$elapsed")" >&2
@@ -3163,7 +3727,7 @@ stage_fail() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "失败：$(stage_prefix)"
+  log_line "сбой：$(stage_prefix)"
   screen_clear_line
   printf '%s %s\n' "$(stage_prefix)" "$(screen_color '1;31' '✗')" >&2
   DM_FAILED_STAGE="$(stage_prefix)"
@@ -3172,9 +3736,9 @@ stage_fail() {
   export DM_STAGE_TITLE
 }
 
-# 警告：屏幕上单独一行，写入日志，并在最终结果中汇总。
+# предупреждение：отдельная строка на экране，запись в журнал，И сводка в итоговом результате。
 warn_user() {
-  log_line "警告：$*"
+  log_line "предупреждение：$*"
   screen_clear_line
   printf '    %s %s\n' "$(screen_color '1;33' '!')" "$*" >&2
   if [[ -n "${DM_WARN_FILE:-}" ]]; then
@@ -3182,18 +3746,18 @@ warn_user() {
   fi
 }
 
-# 错误：写入日志并记录为失败原因；屏幕上的完整说明由最终结果统一给出。
+# ошибка：Записать в лог и зафиксировать как причину сбоя；Полный текст на экране даёт итоговый результат。
 error_user() {
   local reason="$1" hint="${2:-}"
   fail_reason "$reason" "$hint"
   if [[ "${DM_SUMMARY_ARMED:-0}" != "1" ]]; then
     screen_clear_line
     printf '%s %s\n' "$(screen_color '1;31' '✗')" "$reason" >&2
-    [[ -z "$hint" ]] || printf '  建议：%s\n' "$hint" >&2
+    [[ -z "$hint" ]] || printf '  совет：%s\n' "$hint" >&2
   fi
 }
 
-# 最终结果中的“阶段耗时”与“警告”部分。
+# в итоговом результате“время этапов” и “предупреждение”часть。
 print_stage_timings() {
   local title seconds line=""
   [[ -n "${DM_TIMING_FILE:-}" && -s "$DM_TIMING_FILE" ]] || return 0
@@ -3201,93 +3765,91 @@ print_stage_timings() {
     [[ -n "$title" ]] || continue
     line+="${line:+ · }${title} $(format_elapsed "$seconds")"
   done <"$DM_TIMING_FILE"
-  [[ -z "$line" ]] || printf '阶段耗时：%s\n' "$line"
+  [[ -z "$line" ]] || printf 'время этапов：%s\n' "$line"
 }
 
 print_warning_summary() {
   local warning count
   [[ -n "${DM_WARN_FILE:-}" && -s "$DM_WARN_FILE" ]] || return 0
   count="$(awk 'NF' "$DM_WARN_FILE" | wc -l | tr -d ' ')"
-  printf '警告：%s 条\n' "$count"
+  printf 'предупреждение：%s шт.\n' "$count"
   while IFS= read -r warning; do
     [[ -n "$warning" ]] || continue
     printf '  · %s\n' "$warning"
   done < <(awk 'NF && !seen[$0]++' "$DM_WARN_FILE" | head -n 10)
 }
 
-# 失败时的说明：原因、建议、日志位置与最近的日志内容。
+# пояснение при сбое：причина、совет、Расположение лога и последнее содержимое。
 print_failure_details() {
   local reason hint row
   if row="$(fail_reason_read)"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    [[ -z "$reason" ]] || printf '原因：%s\n' "$reason"
-    [[ -z "$hint" ]] || printf '建议：%s\n' "$hint"
+    [[ -z "$reason" ]] || printf 'причина：%s\n' "$reason"
+    [[ -z "$hint" ]] || printf 'совет：%s\n' "$hint"
   fi
   if [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]]; then
-    printf '日志：%s\n' "$DM_LOG_FILE"
-    printf '      反馈问题时请附上这个文件（密钥与密码已自动隐藏），或运行 --diagnose 生成诊断包。\n'
-    printf '最近日志：\n'
+    printf 'журнал：%s\n' "$DM_LOG_FILE"
+    printf '      при обращении в поддержку приложите этот файл（ключи и пароли скрыты），или выполнить --diagnose создать диагностический пакет。\n'
+    printf 'последние записи журнала：\n'
     tail -n 15 "$DM_LOG_FILE" | sed 's/^/  /'
   fi
 }
 
-# 常见错误识别：把 Docker、curl 等工具的英文报错翻译成“原因 + 建议”。
-# 主脚本与生成的恢复脚本共用。
+# Разбор типичных ошибок Docker/curl → «причина + рекомендация».
 
-# 根据错误文本输出“原因<TAB>建议”；无法识别时返回 1。
 explain_error() {
   local text="$1" port
   shopt -s nocasematch
   case "$text" in
     *"port is already allocated"* | *"address already in use"* | *"failed to bind host port"* | *"Bind for "*" failed"*)
       port="$(grep -oE '(Bind for [^ ]*:|host port |0\.0\.0\.0:|\]:)[0-9]+' <<<"$text" | grep -oE '[0-9]+$' | head -n1 || true)"
-      printf '宿主机端口%s已被其他程序占用\t执行 ss -lntp%s 查看占用的进程，停止它或修改端口后重试\n' \
+      printf 'порт хоста%s уже занят другим процессом\tвыполните ss -lntp%s и остановите процесс или смените порт\n' \
         "${port:+ ${port} }" "${port:+ | grep \":${port} \"}"
       ;;
     *"no space left on device"*)
-      printf '磁盘空间不足\t执行 df -h 查看剩余空间，清理后重试（docker system prune 可以清理无用的镜像和容器）\n'
+      printf 'недостаточно места на диске\tсмотрите df -h; при необходимости docker system prune\n'
       ;;
     *"permission denied while trying to connect to the docker"*)
-      printf '当前用户没有访问 Docker 的权限\t请用 root 运行，或用 sudo 运行脚本\n'
+      printf 'нет доступа к Docker от текущего пользователя\tзапустите от root или через sudo\n'
       ;;
     *"cannot connect to the docker daemon"* | *"is the docker daemon running"*)
-      printf 'Docker 服务没有运行\t执行 systemctl start docker 启动 Docker 后重试\n'
+      printf 'служба Docker не запущена\tвыполните systemctl start docker и повторите\n'
       ;;
     *"exec format error"* | *"does not match the detected host platform"* | *"no matching manifest for"*)
-      printf '镜像的 CPU 架构与本机不一致\t请在相同 CPU 架构（如都是 x86_64 或都是 arm64）的服务器之间迁移\n'
+      printf 'архитектура CPU образа не совпадает с этой машиной\tмигрируйте между серверами с одной архитектурой (x86_64 или arm64)\n'
       ;;
     *"pull access denied"* | *"repository does not exist"* | *"manifest unknown"* | *"not found: manifest"*)
-      printf '镜像仓库中找不到该镜像，或需要登录才能拉取\t检查镜像名；私有镜像请先执行 docker login\n'
+      printf 'образ не найден в реестре или нужна авторизация\tпроверьте имя образа; для частных — docker login\n'
       ;;
     *"tls handshake timeout"* | *"i/o timeout"* | *"client.timeout exceeded"* | *"request canceled while waiting"*)
-      printf '连接镜像仓库超时\t检查服务器网络，或为 Docker 配置可用的镜像加速地址后重试\n'
+      printf 'таймаут соединения с реестром образов\tпроверьте сеть или зеркала Docker\n'
       ;;
     *"is already in use by container"*)
-      printf '容器名称已被其他容器占用\t删除或重命名同名容器，或设置 RESTORE_EXISTING=replace\n'
+      printf 'имя контейнера уже занято\tудалите/переименуйте или задайте RESTORE_EXISTING=replace\n'
       ;;
     *"bind source path does not exist"* | *"invalid mount config"*)
-      printf '挂载的宿主机路径不存在\t确认该路径在本机存在后重试\n'
+      printf 'путь bind-монтирования на хосте не существует\tсоздайте путь и повторите\n'
       ;;
     *"could not resolve host"*)
-      printf '无法解析链接中的主机名\t检查链接是否完整、DNS 是否可用\n'
+      printf 'не удалось разрешить имя хоста в ссылке\tпроверьте полноту ссылки и DNS\n'
       ;;
     *"failed to connect"* | *"connection refused"* | *"couldn't connect to server"*)
-      printf '无法连接旧服务器的下载服务\t确认旧服务器上的脚本仍在运行，并检查旧服务器防火墙和云厂商安全组是否放行了下载端口\n'
+      printf 'нет соединения с сервером раздачи на исходном хосте\tубедитесь, что раздача запущена и порт открыт в firewall/security group\n'
       ;;
     *"unhealthy"* | *"did not become healthy"* | *"healthcheck timed out"*)
-      printf '容器启动后健康检查没有通过\t执行 docker logs <容器名> 查看应用日志；启动较慢的服务可以调大 RESTORE_HEALTH_TIMEOUT\n'
+      printf 'контейнер не прошёл healthcheck после запуска\tсмотрите docker logs <имя>; для медленных служб увеличьте RESTORE_HEALTH_TIMEOUT\n'
       ;;
     *"timed out"* | *"connection reset"*)
-      printf '与旧服务器的连接超时或中断\t检查两台服务器之间的网络，以及旧服务器防火墙和安全组设置，然后重试\n'
+      printf 'таймаут или обрыв связи с исходным сервером\tпроверьте сеть и firewall/security group, затем повторите\n'
       ;;
     *"returned error: 404"* | *"404 not found"*)
-      printf '下载地址不存在\t旧服务器可能已经结束传输，或链接没有完整复制；请在旧服务器重新运行备份\n'
+      printf 'адрес скачивания не найден\tраздача могла быть остановлена или ссылка скопирована неполностью; перезапустите раздачу\n'
       ;;
     *"did not remain running"*)
-      printf '容器启动后立即退出\t执行 docker logs <容器名> 查看应用日志\n'
+      printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf '权限不足\t请用 root 或 sudo 运行脚本\n'
+      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
       ;;
     *)
       shopt -u nocasematch
@@ -3297,45 +3859,43 @@ explain_error() {
   shopt -u nocasematch
 }
 
-# 记录失败原因：能识别的报错给出具体原因和建议，否则使用调用方给出的描述。
 fail_with_output() {
   local fallback="$1" output="${2:-}" row reason hint
   if [[ -n "$output" ]] && row="$(explain_error "$output")"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    error_user "${fallback}：${reason}" "$hint"
+    error_user "${fallback}: ${reason}" "$hint"
   else
-    error_user "$fallback" "${3:-查看下方日志中的最后几行了解详情}"
+    error_user "$fallback" "${3:-смотрите последние строки журнала ниже}"
   fi
 }
 
-# 日志末尾的报错文本，用于在命令失败后识别原因。
 log_tail_text() {
   [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]] || return 0
   tail -n "${1:-30}" "$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 进度显示与耗时格式化：主脚本与生成的恢复脚本共用。
+# Отображение прогресса и форматирование времени：общий для главного скрипта и сгенерированного restore。
 #
-# 耗时操作统一通过 run_with_progress 执行，后台 watcher 每秒（非终端每 10 秒）
-# 刷新一行：
-#   知道总量时：[5/7] 保存镜像 ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · 剩余约 20 秒
-#   不知道总量：[4/7] 停机并打包数据 · 卷 mysql_data ⠹ 已处理 1.2GB · 45MB/s · 1 分 3 秒
-#   没有字节数：[7/8] 启动服务 · nginx ⠹ 1 分 3 秒
-# 长时间没有进展时追加说明（DM_PROGRESS_HINT），让用户知道程序仍在运行、在等什么。
+# Длительные операции единообразно через run_with_progress выполнение，фон watcher в секунду（не в терминале каждый 10 с）
+# обновлять одну строку：
+#   когда известен общий объём：[5/7] сохранение образов ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · осталось около 20 с
+#   когда объём неизвестен：[4/7] остановка и упаковка данных · том mysql_data ⠹ обработано 1.2GB · 45MB/s · 1 мин 3 с
+#   нет числа байт：[7/8] запуск служб · nginx ⠹ 1 мин 3 с
+# При долгом простое — дополнительное пояснение（DM_PROGRESS_HINT），Показать, что программа ещё работает、чего ожидать。
 
 format_elapsed() {
   local seconds="${1:-0}"
   ((seconds < 0)) && seconds=0
   if ((seconds >= 3600)); then
-    printf '%d 小时 %d 分 %d 秒\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+    printf '%d ч %d мин %d с\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
   elif ((seconds >= 60)); then
-    printf '%d 分 %d 秒\n' "$((seconds / 60))" "$((seconds % 60))"
+    printf '%d мин %d с\n' "$((seconds / 60))" "$((seconds % 60))"
   else
-    printf '%d 秒\n' "$seconds"
+    printf '%d с\n' "$seconds"
   fi
 }
 
-# 1536 → 1.5KB；整数部分达到两位后不再保留小数。
+# 1536 → 1.5KB；После двух цифр в целой части дробную не показывать。
 human() {
   local b="${1:-0}"
   [[ "$b" =~ ^[0-9]+$ ]] || b=0
@@ -3357,8 +3917,8 @@ progress_file_size() {
   stat -c %s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0
 }
 
-# 当前已处理字节数。spec 为空时没有字节数；"count:路径" 读取计数文件
-# （由 progress_meter 写入）；其他情况视为正在增长的输出文件。
+# Текущее число обработанных байт。spec Если пусто — без счётчика байт；"count:путь" читать файл счётчика
+# （  progress_meter запись）；Иначе считать выходной файл растущим。
 progress_current() {
   local spec="${1:-}" value
   case "$spec" in
@@ -3372,8 +3932,8 @@ progress_current() {
   esac
 }
 
-# 总字节数。可以是数字，也可以是 "header:路径"：从 curl -D 写出的响应头中
-# 读取 Content-Length（下载开始前未知，开始后才能确定）。
+# общее число байт。может быть числом，может также быть "header:путь"： из  curl -D в записанных заголовках ответа
+# чтение Content-Length（неизвестно до начала скачивания，можно определить только после старта）。
 progress_total() {
   local spec="${1:-0}" value
   case "$spec" in
@@ -3387,8 +3947,8 @@ progress_total() {
   echo "$value"
 }
 
-# 在管道中计数：原样转发标准输入到标准输出，并把累计字节数写入计数文件。
-# 没有 python3 时退化为 cat（只是不显示字节数）。
+# подсчёт в конвейере：Пробросить stdin в stdout без изменений，И записать накопленные байты в файл счётчика。
+# нет python3 при этом деградирует до cat（Просто не показывать байты）。
 progress_meter() {
   local count_file="${1:-}"
   if [[ -z "$count_file" || "$count_file" == /dev/null ]] || ! command -v python3 >/dev/null 2>&1; then
@@ -3428,9 +3988,9 @@ progress_bar() {
   printf '%s%s' "${bar// /█}" "${empty// /░}"
 }
 
-# 生成一行进度文字（不含换行）。保持纯函数，便于单元测试。
-#   label current total elapsed [rate 字节/秒] [spinner] [hint]
-# 只在确实知道总量时显示百分比，避免用“假进度条”误导用户。
+# Сформировать строку прогресса（без переводов строк）。сохранять чистую функцию，удобно для модульных тестов。
+#   label current total elapsed [rate байт/с] [spinner] [hint]
+# Проценты только когда известен полный объём，избегать использования“ложный индикатор прогресса”вводит пользователя в заблуждение。
 progress_render() {
   local label="$1" current="${2:-0}" total="${3:-0}" elapsed="${4:-0}"
   local rate="${5:-0}" spinner="${6:-}" hint="${7:-}"
@@ -3442,22 +4002,22 @@ progress_render() {
   if ((total > 0)); then
     ((current <= total)) || current=$total
     percent=$((current * 100 / total))
-    # 总量是估算值时，在命令真正结束前不显示 100%。
+    # когда общий объём — оценка，Не показывать до реального завершения команды 100%。
     ((percent < 100)) || percent=99
     line="${label} $(progress_bar "$percent") ${percent}% · $(human "$current")/$(human "$total")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     if ((rate > 0 && total > current)); then
       remaining=$(((total - current) / rate))
       if ((remaining > 0)); then
-        line+=" · 剩余约 $(format_elapsed "$remaining")"
+        line+=" · осталось около $(format_elapsed "$remaining")"
       else
-        line+=" · 即将完成"
+        line+=" · скоро завершится"
       fi
     else
       line+=" · $(format_elapsed "$elapsed")"
     fi
   elif ((current > 0)); then
-    line="${label}${spinner:+ ${spinner}} 已处理 $(human "$current")"
+    line="${label}${spinner:+ ${spinner}} обработано $(human "$current")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     line+=" · $(format_elapsed "$elapsed")"
   else
@@ -3468,8 +4028,8 @@ progress_render() {
 }
 
 progress_tty_draw() {
-  # 用一次写入覆盖旧内容，再清除新内容右侧的残留；不要先输出一整行空格，
-  # 否则 SSH 或刷新较慢的终端会把中间空帧显示成闪烁。
+  # Одной записью перезаписать старое содержимое，И убрать остатки справа от нового содержимого；Не выводить сначала целую строку пробелов，
+  # иначе SSH Медленный терминал может показывать промежуточные пустые кадры как мерцание。
   printf '\r%s\033[K' "$1" >&2
 }
 
@@ -3477,15 +4037,15 @@ progress_tty_clear() {
   printf '\r\033[K' >&2
 }
 
-# 命令失败只记日志：失败原因由阶段结果与最终结果统一说明，避免屏幕上重复报错。
+# При сбое команды — только в лог：Причину сбоя единообразно описывают этап и итоговый результат，Избежать повторных ошибок на экране。
 progress_finish() {
   local label="$1" rc="$2" elapsed="$3" current="${4:-0}"
   ((rc != 0)) || return 0
   [[ "$current" =~ ^[0-9]+$ ]] || current=0
-  log_line "失败：${label}（退出码 ${rc}，耗时 $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，已处理 %s' "$(human "$current")")）"
+  log_line "сбой：${label}（код выхода ${rc}，длительность $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，обработано %s' "$(human "$current")")）"
 }
 
-# 逐个处理对象时（如扫描容器）在阶段行里显示“第几个/共几个”。
+# при поочерёдной обработке объектов（например сканирование контейнеров）показывать в строке этапа“какой по счёту/всего сколько”。
 progress_count() {
   local label="$1" current="$2" total="$3" item="${4:-}"
   local line
@@ -3493,19 +4053,19 @@ progress_count() {
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$line")"
   elif ((current == total || current % 20 == 0)); then
-    printf '[进度] %s\n' "$(stage_label "$line")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$line")" >&2
   fi
 }
 
-# 不在 run_with_progress 中的等待循环（如健康检查）用它刷新阶段行。
-# 非终端时每 10 秒最多输出一行，避免刷屏。
+# не в / отсутствует run_with_progress цикл ожидания в（например healthcheck）им обновлять строку этапа。
+# в не-терминале каждые 10 не чаще одной строки в секунду，избегать засорения экрана。
 progress_note() {
   local text="$1" now=$SECONDS
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$text")"
   elif ((now - ${DM_LAST_NOTE_AT:--100} >= 10)); then
     DM_LAST_NOTE_AT=$now
-    printf '[进度] %s\n' "$(stage_label "$text")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$text")" >&2
   fi
 }
 
@@ -3525,8 +4085,8 @@ progress_watch() {
   fi
   [[ "$interval" =~ ^[1-9][0-9]*$ ]] || interval=10
   [[ "$stall" =~ ^[1-9][0-9]*$ ]] || stall=30
-  # watcher 被主流程终止时，也必须立即终止其 sleep 子进程。否则 sleep 会继续
-  # 持有命令替换/进程替换的管道，使已经完成的步骤一直等到 interval 到期。
+  # watcher при остановке основным процессом，Немедленно завершить и его sleep дочерний процесс。иначе sleep будет продолжаться
+  # удерживать подстановку команды/конвейер с подстановкой процесса，Дождаться уже завершённых шагов interval истечение срока。
   trap '
     if [[ -n "${timer_pid:-}" ]]; then
       kill "$timer_pid" 2>/dev/null || true
@@ -3535,8 +4095,8 @@ progress_watch() {
     exit 0
   ' TERM INT HUP
   while kill -0 "$owner_pid" 2>/dev/null; do
-    # timer 不需要任何标准流；显式断开可避免它延长调用方管道的生命周期。
-    # stdin 重定向用于关闭继承的管道，不是供 sleep 读取。
+    # timer Стандартные потоки не нужны；Явное закрытие не даёт продлить жизнь pipe вызывающей стороны。
+    # stdin Перенаправление закрывает унаследованный pipe，не предназначен для sleep чтение。
     # shellcheck disable=SC2217
     sleep "$interval" </dev/null >/dev/null 2>&1 &
     timer_pid=$!
@@ -3546,7 +4106,7 @@ progress_watch() {
     current="$(progress_current "$spec")"
     total="$(progress_total "$total_spec")"
     elapsed=$((SECONDS - started))
-    # 速度取指数平滑，避免网络抖动时数字跳得太厉害。
+    # скорость по экспоненциальному сглаживанию，Чтобы при дёргании сети цифры не прыгали слишком сильно。
     if ((SECONDS > last_time)); then
       sample=$(((current - last_bytes) / (SECONDS - last_time)))
       ((sample >= 0)) || sample=0
@@ -3557,7 +4117,7 @@ progress_watch() {
     last_time=$SECONDS
     hint=""
     if ((SECONDS - changed_at >= stall)); then
-      hint="${DM_PROGRESS_HINT:-仍在进行，请耐心等待}"
+      hint="${DM_PROGRESS_HINT:-ещё выполняется，пожалуйста, подождите}"
     fi
     spinner="${frames[$((tick % 10))]}"
     tick=$((tick + 1))
@@ -3565,18 +4125,18 @@ progress_watch() {
       line="$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "$spinner" "$hint")"
       progress_tty_draw "$line"
     else
-      printf '[进度] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
+      printf '[прогресс] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
     fi
   done
   trap - TERM INT HUP
 }
 
-# 运行命令并显示进度。spec/total 的含义见 progress_current / progress_total。
+# Выполнить команду и показать прогресс。spec/total значение см. progress_current / progress_total。
 run_with_progress() {
   local label="$1" spec="$2" total="$3"
   shift 3
   local started=$SECONDS watcher_pid rc current=0 restore_errexit=0
-  log_line "开始：${label}"
+  log_line "старт：${label}"
   case $- in *e*) restore_errexit=1 ;; esac
   progress_watch "$label" "$spec" "$total" "$started" "$$" &
   watcher_pid=$!
@@ -3587,7 +4147,7 @@ run_with_progress() {
   kill "$watcher_pid" 2>/dev/null || true
   wait "$watcher_pid" 2>/dev/null || true
   if [[ -t 2 ]]; then
-    # 回到阶段行，不留下已完成子步骤的进度文字。
+    # вернуться к строке этапа，Не оставлять текст прогресса завершённых подшагов。
     if [[ -n "${DM_STAGE_TITLE:-}" ]]; then
       progress_tty_draw "$(stage_prefix) …"
     else
@@ -3596,7 +4156,7 @@ run_with_progress() {
   fi
   current="$(progress_current "$spec")"
   progress_finish "$label" "$rc" "$((SECONDS - started))" "$current"
-  ((rc != 0)) || log_line "完成：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
+  ((rc != 0)) || log_line "готово：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
   return "$rc"
 }
 
@@ -3618,7 +4178,7 @@ progress_capture_stdout() {
   "$@" >"$outfile"
 }
 
-# 容器改名与网络重连：单容器恢复脚本与恢复事务共用，供失败时还原旧容器。
+# Переименование контейнера и переподключение сети：Скрипт одного контейнера общий с транзакцией восстановления，Для отката к старым контейнерам при сбое。
 
 rename_container_with_retry() {
   local old_name="$1" new_name="$2"
@@ -3659,8 +4219,8 @@ restore_container_networks() {
   done < <(jq -c 'to_entries[]?' "$metadata_file")
 }
 
-# Compose 在 com.docker.compose.project.config_files 标签里用逗号连接多个配置
-# 文件（-f a.yml -f b.yml）。没有逗号时兼容按冒号分隔的旧写法（COMPOSE_FILE）。
+# Compose  в  com.docker.compose.project.config_files В label несколько конфигов через запятую
+# файл（-f a.yml -f b.yml）。Без запятой поддерживается старый формат с двоеточием（COMPOSE_FILE）。
 compose_config_files_split() {
   local raw="$1" sep=","
   [[ -n "$raw" ]] || return 0
@@ -3670,9 +4230,9 @@ compose_config_files_split() {
   printf '%s\n' "${parts[@]}" | awk 'NF'
 }
 
-# 等待健康检查的最长时间：至少是 RESTORE_HEALTH_TIMEOUT（默认 60 秒），并且要
-# 够容器自己的健康检查跑完第一次。有的镜像每 60 秒才检查一次（如 Vaultwarden），
-# 固定等 60 秒会在第一次检查出结果之前就判定超时。
+# Максимальное время ожидания healthcheck：как минимум RESTORE_HEALTH_TIMEOUT（по умолчанию 60 с），и необходимо
+# Дождаться первого прохода healthcheck контейнера。у некоторых образов каждые 60 проверять раз в несколько секунд（например Vaultwarden），
+# фиксированное и т.д. 60 Секунды до первого ответа проверки будут считаться таймаутом。
 health_wait_seconds() {
   local base="${1:-60}" needed
   shift
@@ -3691,22 +4251,22 @@ health_wait_seconds() {
   printf '%s\n' "$needed"
 }
 
-# 恢复决定：迁移前预检中用户（或 RESTORE_AUTO_RESOLVE）做出的选择，由
-# DM_RESTORE_DECISIONS 指向的 JSON 文件传给恢复脚本与单容器恢复脚本。
-# 没有这个文件时所有查询都返回“没有特别决定”，恢复按原配置进行。
+# решения восстановления：В предпроверке перед миграцией пользователь（ или  RESTORE_AUTO_RESOLVE）сделанный выбор， 
+# DM_RESTORE_DECISIONS на который указывает JSON Файл передаётся скрипту восстановления и скрипту одного контейнера。
+# Без этого файла все запросы возвращают пустой результат“нет особого решения”，Восстановление по исходной конфигурации。
 
 decisions_present() {
   [[ -n "${DM_RESTORE_DECISIONS:-}" && -s "${DM_RESTORE_DECISIONS}" ]]
 }
 
-# decision_listed 列表名 值：值是否在决定文件的某个列表里（如 skip_projects）。
+# decision_listed имя списка значение：Значение в списке, определяющем файл（например skip_projects）。
 decision_listed() {
   decisions_present || return 1
   jq -e --arg k "$1" --arg v "$2" '(.[$k] // []) | index($v) != null' \
     "$DM_RESTORE_DECISIONS" >/dev/null 2>&1
 }
 
-# 容器在某个网络中是否改为自动分配 IP（单独选择、网段改为自动或沿用已有网络时都是）。
+# Менять ли auto-assign в сети контейнера IP（выбор по отдельности、При auto-подсети или использовании существующей сети — одинаково）。
 decision_auto_ip() {
   local container="$1" network="$2"
   decisions_present || return 1
@@ -3715,7 +4275,7 @@ decision_auto_ip() {
     decision_listed auto_subnet "$network" || decision_listed reuse_network "$network"
 }
 
-# 端口映射的新宿主机端口；输出为空表示不再对外开放；没有调整时返回 1。
+# Новый порт хоста в port mapping；Пустой вывод — больше не снаружи；при отсутствии изменений возвращает 1。
 decision_port() {
   local container="$1" host_ip="$2" host_port="$3" container_port="$4" proto="$5"
   decisions_present || return 1
@@ -3740,11 +4300,11 @@ dm_capture_command() {
 }
 
 if [[ ! -f "$META" ]]; then
-  error_user "迁移包缺少容器 __NAME__ 的配置文件" "请在旧服务器重新运行备份"
+  error_user "в пакете миграции нет контейнера __NAME__ файл конфигурации" "заново создайте резервную копию на исходном сервере"
   exit 1
 fi
 if ! command -v jq >/dev/null 2>&1; then
-  error_user "恢复容器 __NAME__ 需要 jq" "安装 jq 后重试"
+  error_user "восстановить контейнеры __NAME__ нужно jq" "установка jq затем повторите"
   exit 1
 fi
 
@@ -3769,8 +4329,8 @@ resolve_container_mode() {
       return 0
     fi
   done
-  log_line "依附的容器 ${ref:0:12} 不在迁移包中"
-  fail_reason "依附的容器 ${ref:0:12} 不在迁移包中" "请在旧服务器把它和依附它的容器一起迁移"
+  log_line "зависимый контейнер ${ref:0:12} нет в пакете миграции"
+  fail_reason "зависимый контейнер ${ref:0:12} нет в пакете миграции" "На старом сервере перенесите его вместе с зависимыми контейнерами"
   printf '%s\n' "$mode"
 }
 
@@ -3785,7 +4345,7 @@ decode_base64() {
 name="$(jq -r '.[0].Name | ltrimstr("/")' "$META")"
 image="$(jq -r '.[0].Config.Image' "$META")"
 if [[ -z "$name" || -z "$image" || "$image" == "null" ]]; then
-  error_user "容器 __NAME__ 的配置文件无效" "请在旧服务器重新运行备份"
+  error_user "контейнер __NAME__ недействительный файл конфигурации" "заново создайте резервную копию на исходном сервере"
   exit 1
 fi
 
@@ -3808,19 +4368,19 @@ disconnect_container_networks() {
 
 restore_previous_container() {
   ((replacement_active == 1)) || return 0
-  log_line "新容器 ${name} 未能通过验证，删除它并还原旧容器"
+  log_line "новый контейнер ${name} проверка не пройдена，Удалить и откатить старые контейнеры"
   dm_quiet docker rm -f "$name" || true
   if ((transaction_mode == 1)); then
-    # 数据必须先由主恢复脚本回滚；旧容器在那之后才会改回原名并恢复状态。
+    # Данные сначала откатывает главный скрипт восстановления；Старый контейнер вернёт прежнее имя и состояние только после этого。
     replacement_active=0
     return 0
   fi
   if ! rename_container_with_retry "$replacement_backup_name" "$name"; then
-    warn_user "旧容器自动还原失败，它目前的名称是 ${replacement_backup_name}"
+    warn_user "Автоматический откат старых контейнеров не удался，его текущее имя ${replacement_backup_name}"
     return 1
   fi
   if ! restore_container_networks "$name" "$replacement_networks_file"; then
-    warn_user "旧容器 ${name} 已改回原名，但网络没有完全重新连接"
+    warn_user "прежний контейнер ${name} исходное имя восстановлено，Но сеть восстановлена не полностью"
     return 1
   fi
   case "$replacement_original_state" in
@@ -3833,7 +4393,7 @@ restore_previous_container() {
       ;;
   esac
   replacement_active=0
-  log_line "旧容器已还原：${name}"
+  log_line "старый контейнер восстановлен：${name}"
 }
 
 replacement_exit_handler() {
@@ -3850,10 +4410,10 @@ replacement_exit_handler() {
 trap replacement_exit_handler EXIT
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  detail "镜像 ${image} 不在本机，先在线拉取（此时还没有改动已有容器）"
-  DM_PROGRESS_HINT="正在从镜像仓库下载，网络较慢时可能需要几分钟" \
-    run_with_activity "拉取镜像 ${image}" dm_quiet docker pull "$image" || {
-    fail_with_output "容器 ${name} 的镜像 ${image} 拉取失败（已有容器保持不变）" "$(log_tail_text 10)"
+  detail "образ ${image} не на этой машине，сначала скачать онлайн（Существующие контейнеры ещё не изменены）"
+  DM_PROGRESS_HINT="Загрузка из реестра образов，при медленной сети может занять несколько минут" \
+    run_with_activity "загрузка образа ${image}" dm_quiet docker pull "$image" || {
+    fail_with_output "контейнер ${name} образ ${image} сбой загрузки（существующие контейнеры не меняются）" "$(log_tail_text 10)"
     exit 1
   }
 fi
@@ -3867,11 +4427,11 @@ if docker container inspect "$name" >/dev/null 2>&1; then
   fi
   case "${RESTORE_EXISTING:-replace}" in
     replace)
-      detail "新服务器已有同名容器 ${name}，替换它以恢复完整配置（失败时会还原）"
+      detail "На новом сервере уже есть контейнер с таким именем ${name}，Заменить его, чтобы восстановить полную конфигурацию（при сбое будет откат）"
       replacement_original_state="$existing_state"
       replacement_backup_name="${name}.docker-migrate-backup-$$"
       if docker container inspect "$replacement_backup_name" >/dev/null 2>&1; then
-        error_user "回滚用的容器名 ${replacement_backup_name} 已被占用" "删除或重命名这个容器后重试"
+        error_user "имя контейнера для отката ${replacement_backup_name} уже занят" "Удалите или переименуйте этот контейнер и повторите"
         exit 1
       fi
       if ((transaction_mode == 1)); then
@@ -3882,43 +4442,43 @@ if docker container inspect "$name" >/dev/null 2>&1; then
       fi
       if ! docker inspect "$name" | jq '.[0].NetworkSettings.Networks // {}' \
         >"$replacement_networks_file"; then
-        error_user "无法记录已有容器 ${name} 的网络配置（已有容器保持不变）"
+        error_user "Не удалось зафиксировать существующие контейнеры ${name} сетевая конфигурация（существующие контейнеры не меняются）"
         exit 1
       fi
       if ((transaction_mode == 1)); then
-        # Write-ahead：旧容器 rename 前先登记回滚名称；登记失败时尚未改动目标。
+        # Write-ahead：прежний контейнер rename Сначала зарегистрировать имена для отката；При сбое регистрации цель ещё не тронута。
         printf '%s\t%s\t%s\n' "$name" "$replacement_backup_name" "$replacement_original_state" \
           >>"${RESTORE_TRANSACTION_DIR}/standalone_backups.tsv" || exit 1
       fi
       [[ "$existing_state" == "paused" ]] && dm_quiet docker unpause "$name" || true
       case "$existing_state" in
         running | restarting | paused)
-          run_with_activity "停止已有容器 ${name}" dm_quiet docker stop "$name" || {
-            fail_with_output "无法停止已有容器 ${name}（它保持不变）" "$(log_tail_text 10)"
+          run_with_activity "остановить существующий контейнер ${name}" dm_quiet docker stop "$name" || {
+            fail_with_output "Не удалось остановить существующие контейнеры ${name}（оно не изменяется）" "$(log_tail_text 10)"
             exit 1
           }
           ;;
       esac
       dm_quiet docker rename "$name" "$replacement_backup_name" || {
-        fail_with_output "无法先备份已有容器 ${name}（它保持不变）" "$(log_tail_text 10)"
+        fail_with_output "Не удалось сначала сделать резервную копию существующих контейнеров ${name}（оно не изменяется）" "$(log_tail_text 10)"
         exit 1
       }
       replacement_active=1
       if ! disconnect_container_networks "$replacement_backup_name" "$replacement_networks_file"; then
-        fail_with_output "无法释放已有容器 ${name} 占用的网络地址" "$(log_tail_text 10)"
+        fail_with_output "Не удалось освободить существующие контейнеры ${name} занятый сетевой адрес" "$(log_tail_text 10)"
         exit 1
       fi
       ;;
     skip)
-      warn_user "容器 ${name} 已存在，按 RESTORE_EXISTING=skip 保持不变"
+      warn_user "контейнер ${name} уже существует，по RESTORE_EXISTING=skip без изменений"
       exit 0
       ;;
     fail)
-      error_user "容器 ${name} 已存在（RESTORE_EXISTING=fail 不允许替换）" "删除这个容器，或改用 RESTORE_EXISTING=replace"
+      error_user "контейнер ${name} уже существует（RESTORE_EXISTING=fail замена запрещена）" "удалить этот контейнер，или используйте RESTORE_EXISTING=replace"
       exit 1
       ;;
     *)
-      error_user "RESTORE_EXISTING 的值无效：${RESTORE_EXISTING}" "可用的值是 replace、skip 或 fail"
+      error_user "RESTORE_EXISTING  недопустимое значение ：${RESTORE_EXISTING}" "допустимые значения replace、skip  или  fail"
       exit 1
       ;;
   esac
@@ -3935,9 +4495,9 @@ cmd_args=()
 
 mapfile -t entrypoint < <(jq -r '.[0].Config.Entrypoint[]?' "$META")
 mapfile -t cmd < <(jq -r '.[0].Config.Cmd[]?' "$META")
-# docker run --entrypoint 只能写一段：多段的入口（如 dumb-init -- entrypoint.sh）
-# 会被拆进命令里，配置就和原来不一样了，镜像更新后命令也会被固定住。
-# 和镜像默认值相同的部分不传，由镜像自己提供。
+# docker run --entrypoint можно записать только один фрагмент：точка входа для нескольких сегментов（например dumb-init -- entrypoint.sh）
+# будет разбито в команде，Конфигурация уже не совпадает с исходной，После обновления образа команда тоже фиксируется。
+# Части, совпадающие с дефолтом образа, не передавать，предоставляется самим образом。
 image_entry_cmd="$(docker image inspect "$image" 2>/dev/null |
   jq -c '.[0].Config | [.Entrypoint // [], .Cmd // []]' 2>/dev/null || echo null)"
 container_entry_cmd="$(jq -c '.[0].Config | [.Entrypoint // [], .Cmd // []]' "$META")"
@@ -3964,9 +4524,9 @@ user="$(jq -r '.[0].Config.User // empty' "$META")"
 workdir="$(jq -r '.[0].Config.WorkingDir // empty' "$META")"
 [[ -n "$workdir" ]] && args+=(-w "$workdir")
 
-# 共享 host 或其他容器的网络命名空间时，hostname、DNS、hosts 与端口都继承自
-# 宿主机/被依附容器：inspect 里记录的是对方的值，再传给 docker run 会被拒绝
-# （conflicting options: hostname and the network mode）或在新服务器上失真。
+# общий host Или в network namespace другого контейнера，hostname、DNS、hosts и порты наследуются от
+# хост/зависимый контейнер：inspect Там записано значение с другой стороны，передать далее docker run будет отклонено
+# （conflicting options: hostname and the network mode）Или искажение на новом сервере。
 raw_network_mode="$(jq -r '.[0].HostConfig.NetworkMode // empty' "$META")"
 netns_shared=""
 case "$raw_network_mode" in
@@ -4004,11 +4564,11 @@ jq -e '.[0].HostConfig.Privileged == true' "$META" >/dev/null 2>&1 && args+=(--p
 jq -e '.[0].HostConfig.ReadonlyRootfs == true' "$META" >/dev/null 2>&1 && args+=(--read-only)
 jq -e '.[0].HostConfig.Init == true' "$META" >/dev/null 2>&1 && args+=(--init)
 
-# --- 设备映射: --device ---
+# --- отображение устройств: --device ---
 mapfile -t devices < <(jq -r '.[0].HostConfig.Devices[]? | "\(.PathOnHost):\(.PathInContainer)\(if .CgroupPermissions then ":\(.CgroupPermissions)" else "" end)"' "$META")
 for d in "${devices[@]}"; do args+=(--device "$d"); done
 
-# --- 资源限制: --memory, --cpus, --shm-size ---
+# --- лимиты ресурсов: --memory, --cpus, --shm-size ---
 shm_size="$(jq -r '.[0].HostConfig.ShmSize // 0' "$META")"
 if [[ "$shm_size" != "0" && "$shm_size" != "null" ]]; then args+=(--shm-size "${shm_size}b"); fi
 
@@ -4045,7 +4605,7 @@ cpuset_mems="$(jq -r '.[0].HostConfig.CpusetMems // empty' "$META")"
 oom_kill_disable="$(jq -r '.[0].HostConfig.OomKillDisable // false' "$META")"
 [[ "$oom_kill_disable" == "true" ]] && args+=(--oom-kill-disable)
 
-# --- 命名空间模式: --pid, --ipc, --uts ---
+# --- режим namespace: --pid, --ipc, --uts ---
 pid_mode="$(jq -r '.[0].HostConfig.PidMode // empty' "$META")"
 if [[ -n "$pid_mode" && "$pid_mode" != "null" ]]; then
   pid_mode="$(resolve_container_mode "$pid_mode")"
@@ -4063,10 +4623,10 @@ if [[ -n "$uts_mode" && "$uts_mode" != "null" && "$uts_mode" != "default" ]]; th
   args+=(--uts "$uts_mode")
 fi
 
-# --- 健康检查: 正确区分 NONE / CMD / CMD-SHELL ---
-# 镜像（含 docker commit 生成的快照镜像）已带有相同的健康检查时不再传参：
-# docker run 只能表达 CMD-SHELL，把 exec 形式的 CMD 改写成 shell 形式会让
-# 没有 /bin/sh 的镜像（如 distroless）健康检查永远失败。
+# --- healthcheck: корректно различать NONE / CMD / CMD-SHELL ---
+# образ（содержит docker commit сгенерированный снимок-образ）Если уже тот же healthcheck — параметры не передавать：
+# docker run может выражать только CMD-SHELL， exec в форме CMD переписать как shell форма приведёт к
+# нет /bin/sh образ（например distroless）Health check всегда падает。
 hc_kind="$(jq -r '.[0].Config.Healthcheck.Test[0] // empty' "$META" 2>/dev/null || true)"
 meta_hc="$(jq -cS '.[0].Config.Healthcheck // null' "$META" 2>/dev/null || echo null)"
 image_hc="$(docker image inspect "$image" 2>/dev/null | jq -cS '.[0].Config.Healthcheck // null' 2>/dev/null || echo null)"
@@ -4079,7 +4639,7 @@ elif [[ "$hc_kind" == "CMD" || "$hc_kind" == "CMD-SHELL" ]]; then
     hc_test="$(jq -r '.[0].Config.Healthcheck.Test[1] // empty' "$META")"
   else
     hc_test="$(jq -r '.[0].Config.Healthcheck.Test[1:] | map(@sh) | join(" ")' "$META")"
-    warn_user "容器 ${name} 的健康检查改写为 shell 形式（镜像需要包含 /bin/sh）：${hc_test}"
+    warn_user "контейнер ${name} health check переписан как shell форма（образ должен содержать /bin/sh）：${hc_test}"
   fi
   hc_interval="$(jq -r '.[0].Config.Healthcheck.Interval // 30000000000' "$META")"
   hc_timeout="$(jq -r '.[0].Config.Healthcheck.Timeout // 30000000000' "$META")"
@@ -4096,7 +4656,7 @@ elif [[ "$hc_kind" == "CMD" || "$hc_kind" == "CMD-SHELL" ]]; then
   fi
 fi
 
-# --- runtime: --runtime (例如 nvidia) ---
+# --- runtime: --runtime (например nvidia) ---
 runtime="$(jq -r '.[0].HostConfig.Runtime // empty' "$META")"
 if [[ -n "$runtime" && "$runtime" != "null" && "$runtime" != "runc" ]]; then
   args+=(--runtime "$runtime")
@@ -4147,11 +4707,11 @@ if [[ "$publish_all" == "true" && -z "$netns_shared" ]]; then
   args+=(-P)
 fi
 
-# 关键修复：稳健还原 PortBindings。
-# 旧脚本在 HostPort 为空或 IPv6 HostIp 场景下容易生成无效 -p；这里跳过空 HostPort，并给 IPv6 加 []。
+# критическое исправление：надёжное восстановление PortBindings。
+# старый скрипт в HostPort пустое или IPv6 HostIp В таком сценарии легко получить недействительный -p；здесь пропускать пустые HostPort，и задать IPv6 добавить []。
 port_bindings=()
-# host 网络下端口直接暴露在宿主机，container 网络下端口属于被依附容器；
-# 两种模式都不能（也无需）再 -p 发布。
+# host Порт в сети напрямую на хосте，container Порт в сети принадлежит зависимому контейнеру；
+# оба режима не могут（также не требуется） снова  -p выпуск。
 if [[ -z "$netns_shared" ]]; then
   mapfile -t port_bindings < <(jq -r '.[0].HostConfig.PortBindings // {} | to_entries[]? | .key as $c | .value[]? | "\(.HostIp // "")|\(.HostPort // "")|\($c)"' "$META")
 fi
@@ -4162,22 +4722,22 @@ for p in "${port_bindings[@]}"; do
   host_port="${rest%%|*}"
   cont_port="${rest#*|}"
 
-  # 空 HostPort 是 Docker 随机端口分配（如 -p 80 或 -p 0.0.0.0::80），保留空 HostPort 让 Docker 重新随机分配
+  # пусто HostPort   Docker случайное назначение порта（например -p 80  или  -p 0.0.0.0::80），сохранить пустым HostPort   Docker заново назначить случайно
   [[ -z "$cont_port" ]] && continue
 
-  # 迁移前预检中选择了换端口或不对外开放时，按选择调整。
+  # Когда на префлайте выбран другой порт или отказ от внешнего доступа，скорректировать по выбору。
   if [[ -n "$host_port" ]] &&
     decided_port="$(decision_port "$name" "$host_ip" "$host_port" "${cont_port%%/*}" "$([[ "$cont_port" == */* ]] && echo "${cont_port#*/}" || echo tcp)")"; then
     if [[ -z "$decided_port" ]]; then
-      detail "端口 ${host_port} 按预检时的选择不再对外开放"
+      detail "порт ${host_port} По выбору префлайта — без внешнего доступа"
       continue
     fi
-    detail "端口按预检时的选择改为：${host_port} -> ${decided_port}"
+    detail "Порт по выбору префлайта изменён на：${host_port} -> ${decided_port}"
     host_port="$decided_port"
   fi
 
   if [[ -z "$host_port" || "$host_port" == "null" ]]; then
-    # 随机端口：格式为 -p [ip::]containerPort[/proto]
+    # случайный порт：формат: -p [ip::]containerPort[/proto]
     host_port=""
   fi
 
@@ -4192,7 +4752,7 @@ for p in "${port_bindings[@]}"; do
   fi
   args+=(-p "$port_binding")
   published_ports+=("$port_binding")
-  detail "端口映射：${host_ip:-0.0.0.0}:${host_port} -> ${cont_port}"
+  detail "отображение портов：${host_ip:-0.0.0.0}:${host_port} -> ${cont_port}"
 done
 
 mapfile -t mounts < <(jq -r '.[0].Mounts[]? | @base64' "$META")
@@ -4214,8 +4774,8 @@ for m in "${mounts[@]}"; do
   opts=()
   if [[ -n "$mode" && "$mode" != "null" ]]; then
     IFS=',' read -r -a mode_parts <<<"$mode"
-    # Mode 里的 ro/rw 与 RW 字段重复；读写属性统一由 RW 决定，否则会生成
-    # Docker 拒绝的 ro,ro。
+    # Mode  в  ro/rw  и  RW дублирование поля；атрибуты чтения/записи единообразно задаются RW решение，иначе будет создан
+    # Docker отклонённое ro,ro。
     for part in "${mode_parts[@]}"; do
       case "$part" in "" | ro | rw) ;; *) opts+=("$part") ;; esac
     done
@@ -4245,12 +4805,12 @@ fi
 
 if [[ "$primary_net" != "bridge" && "$primary_net" != "host" &&
   "$primary_net" != "none" && "$primary_net" != container:* ]]; then
-  # 只还原用户显式指定的静态 IP（IPAMConfig）。Docker 动态分配的地址若被
-  # 固定下来，会与目标端同网络的其他容器冲突，也改变了原有配置。
+  # Восстанавливать только явно указанные static-привязки IP（IPAMConfig）。Docker Если динамически назначенный адрес
+  # зафиксировать，Конфликт с другими контейнерами в той же сети на целевой стороне，Также изменена исходная конфигурация。
   primary_ip="$(jq -r --arg n "$primary_net" '.[0].NetworkSettings.Networks[$n].IPAMConfig.IPv4Address // empty' "$META")"
   primary_ip6="$(jq -r --arg n "$primary_net" '.[0].NetworkSettings.Networks[$n].IPAMConfig.IPv6Address // empty' "$META")"
   if decision_auto_ip "$name" "$primary_net"; then
-    detail "网络 ${primary_net} 中按预检时的选择改为自动分配 IP"
+    detail "сеть ${primary_net} По выбору префлайта — auto-assign IP"
     primary_ip=""
     primary_ip6=""
   fi
@@ -4278,13 +4838,13 @@ run_output="$(cat "$run_log")"
 rm -f "$run_log"
 
 if [[ $run_rc -ne 0 ]]; then
-  log_line "容器 ${name} 创建失败（退出码 ${run_rc}）：${run_output}"
-  ((${#published_ports[@]} == 0)) || log_line "本次尝试绑定的端口：${published_ports[*]}"
-  fail_with_output "容器 ${name} 创建失败" "$run_output"
+  log_line "контейнер ${name} создание не удалось（код выхода ${run_rc}）：${run_output}"
+  ((${#published_ports[@]} == 0)) || log_line "Порт, к которому привязывались в этой попытке：${published_ports[*]}"
+  fail_with_output "контейнер ${name} создание не удалось" "$run_output"
   exit "$run_rc"
 fi
 
-# 连接额外网络。
+# подключить дополнительную сеть。
 network_restore_failed=0
 if [[ "$network_mode" != "host" && "$network_mode" != "none" && "$network_mode" != container:* ]]; then
   mapfile -t net_entries < <(jq -r '.[0].NetworkSettings.Networks | to_entries[]? | @base64' "$META")
@@ -4307,8 +4867,8 @@ if [[ "$network_mode" != "host" && "$network_mode" != "none" && "$network_mode" 
     fi
     dm_quiet docker network connect "${conn_args[@]}" "$net_name" "$name" || {
       network_restore_failed=1
-      fail_with_output "容器 ${name} 无法连接网络 ${net_name}" "$(log_tail_text 10)" \
-        "macvlan、ipvlan、overlay 网络需要先在新服务器手动创建"
+      fail_with_output "контейнер ${name} не удаётся подключиться к сети ${net_name}" "$(log_tail_text 10)" \
+        "macvlan、ipvlan、overlay Сеть нужно сначала создать вручную на новом сервере"
     }
   done
 fi
@@ -4316,15 +4876,15 @@ if ((network_restore_failed == 1)); then
   exit 1
 fi
 
-# 运行中的源容器必须通过启动验证，避免“docker run -d 成功但进程随即退出”后
-# 过早删除旧容器。显式 healthcheck 沿用完整健康等待；没有 healthcheck 时要求
-# 容器在一个短暂窗口内持续为 running。
+# Работающие исходные контейнеры должны пройти проверку запуска，чтобы избежать“docker run -d Успех, но процесс сразу завершился” после 
+# преждевременное удаление старого контейнера。явно healthcheck Сохранить полное ожидание health；нет healthcheck требуется при
+# Контейнер в коротком окне продолжает работать running。
 health_kind="$(jq -r '.[0].Config.Healthcheck.Test[0] // empty' "$META" 2>/dev/null || true)"
 if [[ "$original_running" == "true" &&
   ("$health_kind" == "CMD" || "$health_kind" == "CMD-SHELL") ]]; then
   health_timeout="${RESTORE_HEALTH_TIMEOUT:-60}"
   if ! [[ "$health_timeout" =~ ^[1-9][0-9]*$ ]] || ((health_timeout > 3600)); then
-    error_user "RESTORE_HEALTH_TIMEOUT 的值无效：$health_timeout" "请设置为 1 到 3600 之间的秒数"
+    error_user "RESTORE_HEALTH_TIMEOUT  недопустимое значение ：$health_timeout" "задайте 1  до  3600 секунд между"
     exit 1
   fi
   health_timeout="$(health_wait_seconds "$health_timeout" "$name")"
@@ -4337,31 +4897,31 @@ if [[ "$original_running" == "true" &&
     health_elapsed=$((SECONDS - health_started))
     case "$health_status" in
       healthy)
-        log_line "[完成] 容器健康检查：$name · ${health_elapsed}秒"
+        log_line "[готово] healthcheck контейнера：$name · ${health_elapsed}с"
         break
         ;;
       unhealthy | exited | dead)
-        error_user "容器 ${name} 健康检查没有通过（${health_status}）" "执行 docker logs ${name} 查看应用日志"
+        error_user "контейнер ${name} healthcheck не прошёл（${health_status}）" "выполнение docker logs ${name} смотрите журнал приложения"
         exit 1
         ;;
     esac
     if [[ "$health_status" != "$health_last_status" ]] || ((health_elapsed >= health_next_report)); then
-      log_line "[进度] 容器健康检查：$name · ${health_status:-未知} · ${health_elapsed}/${health_timeout}秒"
+      log_line "[прогресс] healthcheck контейнера：$name · ${health_status:-неизвестно} · ${health_elapsed}/${health_timeout}с"
       health_last_status="$health_status"
       health_next_report=$((health_elapsed + 5))
     fi
-    progress_note "${name} 健康检查 · ${health_status:-starting} · ${health_elapsed}/${health_timeout} 秒"
+    progress_note "${name} healthcheck · ${health_status:-starting} · ${health_elapsed}/${health_timeout} с"
     sleep 1
   done
   if [[ "${health_status:-}" != "healthy" ]]; then
-    error_user "容器 ${name} 健康检查超时（${health_timeout} 秒）" \
-      "执行 docker logs ${name} 查看应用日志；启动较慢的服务可以调大 RESTORE_HEALTH_TIMEOUT"
+    error_user "контейнер ${name} таймаут healthcheck（${health_timeout} с）" \
+      "выполнение docker logs ${name} смотрите журнал приложения；Для медленного старта службы увеличьте таймаут RESTORE_HEALTH_TIMEOUT"
     exit 1
   fi
 elif [[ "$original_running" == "true" ]]; then
   startup_grace="${RESTORE_STARTUP_GRACE:-3}"
   if ! [[ "$startup_grace" =~ ^[1-9][0-9]*$ ]] || ((startup_grace > 300)); then
-    error_user "RESTORE_STARTUP_GRACE 的值无效：$startup_grace" "请设置为 1 到 300 之间的秒数"
+    error_user "RESTORE_STARTUP_GRACE  недопустимое значение ：$startup_grace" "задайте 1  до  300 секунд между"
     exit 1
   fi
   startup_deadline=$((SECONDS + startup_grace))
@@ -4372,47 +4932,47 @@ elif [[ "$original_running" == "true" ]]; then
     case "$startup_status" in
       running) ;;
       *)
-        error_user "容器 ${name} 启动后立即退出（${startup_status:-missing}）" "执行 docker logs ${name} 查看应用日志"
+        error_user "контейнер ${name} сразу завершается после запуска（${startup_status:-missing}）" "выполнение docker logs ${name} смотрите журнал приложения"
         exit 1
         ;;
     esac
     startup_elapsed=$((SECONDS - startup_started))
     if ((startup_elapsed >= startup_next_report)); then
-      log_line "[进度] 容器启动验证：$name · running · ${startup_elapsed}/${startup_grace}秒"
+      log_line "[прогресс] проверка запуска контейнера：$name · running · ${startup_elapsed}/${startup_grace}с"
       startup_next_report=$((startup_elapsed + 5))
     fi
     ((SECONDS >= startup_deadline)) && break
     sleep 1
   done
-  log_line "[完成] 容器启动验证：$name · $((SECONDS - startup_started))秒"
+  log_line "[готово] проверка запуска контейнера：$name · $((SECONDS - startup_started))с"
 fi
 
 snapshot_original="$(jq -r '.[0].DockerMigrate.original_image // empty' "$META")"
 if [[ -n "$snapshot_original" ]]; then
-  warn_user "${name} 使用快照镜像保留了容器内的改动，以后升级请用原镜像 ${snapshot_original} 重建"
+  warn_user "${name} Снимок образа сохранил изменения внутри контейнера，При обновлении используйте исходный образ ${snapshot_original} пересоздание"
 fi
 
 if [[ "$original_paused" == "true" ]]; then
   dm_quiet docker pause "$name" || {
-    error_user "无法把容器 ${name} 恢复为暂停状态"
+    error_user "нельзя поместить контейнер ${name} восстановить в состояние паузы"
     exit 1
   }
 fi
 
 if ((replacement_active == 1)); then
   if ((transaction_mode == 1)); then
-    # 由全局事务在全部项目、数据和健康检查通过后统一删除回滚容器。
+    # Глобальной транзакцией по всему проекту、После успеха данных и healthcheck единообразно удалить контейнеры отката。
     replacement_active=0
-    log_line "替换已验证，回滚容器 ${replacement_backup_name} 保留到事务提交"
+    log_line "замена проверена，откат контейнера ${replacement_backup_name} сохранять до фиксации транзакции"
   elif dm_quiet docker rm -f "$replacement_backup_name"; then
     replacement_active=0
-    log_line "替换已验证，已删除回滚容器 ${replacement_backup_name}"
+    log_line "замена проверена，контейнер отката удалён ${replacement_backup_name}"
   else
-    warn_user "新容器已运行，但回滚容器 ${replacement_backup_name} 没能删除，可以手动执行 docker rm -f ${replacement_backup_name}"
+    warn_user "новый контейнер запущен，но контейнер отката ${replacement_backup_name} не удалось удалить，можно выполнить вручную docker rm -f ${replacement_backup_name}"
   fi
 fi
 RUN_SH
-  # 安全转义容器名中的 \ / &，防止 sed 替换出错
+  # Безопасное экранирование в имени контейнера \ / &，предотвратить sed ошибка при замене
   local escaped_name="$name"
   escaped_name="${escaped_name//\\/\\\\}" # \ → \\
   escaped_name="${escaped_name//\//\\/}"  # / → \/
@@ -4424,7 +4984,7 @@ RUN_SH
 }
 
 #####################################
-# 生成恢复主脚本
+# Сформировать главный restore-скрипт
 #####################################
 write_bundle_restore_script() {
   local out="$1"
@@ -4436,13 +4996,13 @@ umask 077
 BUNDLE_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$BUNDLE_DIR"
 
-# 彩色输出：主脚本与生成的恢复脚本共用。
+# цветной вывод：общий для главного скрипта и сгенерированного restore。
 BLUE() { echo -e "\033[1;34m$*\033[0m"; }
 YEL() { echo -e "\033[1;33m$*\033[0m"; }
 RED() { echo -e "\033[1;31m$*\033[0m"; }
 OK() { echo -e "\033[1;32m$*\033[0m"; }
 
-# 通用工具：主脚本与生成的恢复脚本共用。
+# универсальные утилиты：общий для главного скрипта и сгенерированного restore。
 
 run_with_timeout() {
   local seconds="$1"
@@ -4469,18 +5029,18 @@ sha256_file() {
   fi
 }
 
-# 运行日志：主脚本与生成的恢复脚本共用。
+# журнал выполнения：общий для главного скрипта и сгенерированного restore。
 #
-# 屏幕只显示阶段、进度、警告和最终结果；每一步的细节、执行的命令及其完整
-# 输出都写进日志文件。成功后日志自动删除，失败时保留并在结果中给出路径，
-# 方便用户反馈。子脚本（restore.sh、单容器恢复脚本）通过环境变量沿用父进程
-# 的日志文件，由创建日志的进程负责收尾。
+# на экране показываются только этапы、прогресс、предупреждения и итоговый результат；детали каждого шага、Выполняемая команда и её полный
+# Весь вывод пишется в лог-файл。После успеха лог удаляется автоматически，При сбое сохранить и указать путь в результате，
+# удобно для обратной связи пользователя。дочерний скрипт（restore.sh、скрипт восстановления одного контейнера）Наследовать от родителя через переменные окружения
+# файл журнала，Завершение — у процесса, создавшего лог。
 #
-# DOCKER_MIGRATE_VERBOSE=1（或 --verbose）时，细节同时显示在屏幕上。
-# DOCKER_MIGRATE_LOG_DIR 可指定日志目录，默认 ~/docker_migrate_logs。
+# DOCKER_MIGRATE_VERBOSE=1（ или  --verbose） время ，Детали одновременно выводятся на экран。
+# DOCKER_MIGRATE_LOG_DIR можно указать каталог журнала，по умолчанию ~/docker_migrate_logs。
 
-# 写入日志前隐藏敏感信息：迁移链接中的密钥，以及 -e/--env 传入或形如
-# *PASSWORD=*、*TOKEN=* 的环境变量值（容器配置里常有数据库密码）。
+# Скрыть чувствительные данные перед записью в лог：Ключ в ссылке миграции，а также -e/--env переданный или вида
+# *PASSWORD=*、*TOKEN=* значения переменных окружения（В конфиге контейнера часто пароль БД）。
 log_redact() {
   sed -E \
     -e 's/((secret|iv|mac)=)[0-9A-Fa-f]+/\1***/g' \
@@ -4493,13 +5053,13 @@ log_timestamp() {
   date '+%H:%M:%S'
 }
 
-# 追加一行到日志（不显示在屏幕上）。
+# добавить строку в журнал（не показывать на экране）。
 log_line() {
   [[ -n "${DM_LOG_FILE:-}" ]] || return 0
   printf '[%s] %s\n' "$(log_timestamp)" "$*" | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 细节信息：总是写入日志，--verbose 时也显示在屏幕上。
+# детальная информация：всегда писать в журнал，--verbose Также показывать на экране。
 detail() {
   log_line "$*"
   if [[ "${DOCKER_MIGRATE_VERBOSE:-0}" == "1" ]]; then
@@ -4508,8 +5068,8 @@ detail() {
   fi
 }
 
-# 运行命令，把标准输出与错误输出都记进日志而不是丢弃；没有日志时保持静默。
-# 命令失败时记录退出码，失败原因因此有据可查。
+# выполнение команды，Записывать stdout и stderr в лог, а не отбрасывать；Без лога — тишина。
+# При сбое команды записать код выхода，Причина сбоя таким образом задокументирована。
 dm_quiet() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -4518,11 +5078,11 @@ dm_quiet() {
   fi
   log_line "\$ $*"
   "$@" >>"$DM_LOG_FILE" 2>&1 || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 只把错误输出记进日志，标准输出照常返回给调用方（用于需要捕获输出的命令）。
+# В лог записывать только stderr，stdout возвращается вызывающей стороне как обычно（Для команд, где нужно перехватить вывод）。
 dm_logged() {
   local rc=0
   if [[ -z "${DM_LOG_FILE:-}" ]]; then
@@ -4531,35 +5091,35 @@ dm_logged() {
   fi
   log_line "\$ $*"
   "$@" 2>>"$DM_LOG_FILE" || rc=$?
-  ((rc == 0)) || log_line "  → 退出码 ${rc}"
+  ((rc == 0)) || log_line "  → код выхода ${rc}"
   return "$rc"
 }
 
-# 日志开头的环境信息：反馈问题时最常需要的版本与资源情况。
+# Сведения об окружении в начале лога：Версия и ресурсы, чаще всего нужные при обращении в поддержку。
 log_environment() {
   local kind="$1"
   shift
   printf '===== Docker Migrate %s · %s · %s =====\n' "${SCRIPT_VERSION:-unknown}" "$kind" "$(date '+%Y-%m-%d %H:%M:%S %z')"
-  printf '参数：%s\n' "$*"
-  printf '系统：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
+  printf 'параметр：%s\n' "$*"
+  printf 'система：%s\n' "$(uname -srm 2>/dev/null || echo unknown)"
   if [[ -r /etc/os-release ]]; then
-    printf '发行版：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
+    printf 'дистрибутив：%s\n' "$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-${NAME:-unknown}}")"
   fi
   printf 'bash：%s\n' "${BASH_VERSION:-unknown}"
-  printf '用户：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
+  printf 'пользователь：uid=%s\n' "$(id -u 2>/dev/null || echo unknown)"
   printf 'Docker：%s\n' "$(docker version --format 'client {{.Client.Version}} / server {{.Server.Version}}' 2>&1 | head -n1)"
-  printf 'Docker 存储：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
-  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo '未安装'; } | head -n1)"
-  printf '工具：jq %s · python3 %s · openssl %s\n' \
-    "$(jq --version 2>/dev/null || echo '未安装')" \
+  printf 'Docker хранилище：%s\n' "$(docker info --format '{{.Driver}} · {{.DockerRootDir}} · cgroup {{.CgroupVersion}}' 2>&1 | head -n1)"
+  printf 'Compose：%s\n' "$({ docker compose version --short 2>/dev/null || docker-compose version --short 2>/dev/null || echo 'не установлено'; } | head -n1)"
+  printf 'утилита：jq %s · python3 %s · openssl %s\n' \
+    "$(jq --version 2>/dev/null || echo 'не установлено')" \
     "$(python3 --version 2>/dev/null | awk '{print $2}' || true)" \
     "$(openssl version 2>/dev/null | awk '{print $2}' || true)"
-  printf '磁盘：\n'
+  printf 'диск：\n'
   df -h "$PWD" "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /)" 2>/dev/null | sed 's/^/  /' || true
   printf '%s\n' '=================================================='
 }
 
-# 创建日志文件；子进程已从父进程继承日志时直接沿用。
+# создать файл журнала；Если дочерний процесс унаследовал лог от родителя — использовать его。
 log_init() {
   local kind="$1" dir
   shift
@@ -4588,11 +5148,11 @@ log_init() {
   log_environment "$kind" "$@" 2>&1 | log_redact >>"$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 创建日志的进程在结束时调用：成功则删除日志及附属文件，失败则保留。
+# Процесс, создавший лог, вызывает при завершении：При успехе удалить лог и связанные файлы，при сбое сохранить。
 log_finish() {
   local success="$1"
   [[ -n "${DM_LOG_FILE:-}" && "${DM_LOG_OWNER:-}" == "$$" ]] || return 0
-  # DOCKER_MIGRATE_KEEP_LOG=1 时成功也保留日志，便于排查或测试。
+  # DOCKER_MIGRATE_KEEP_LOG=1 При успехе лог тоже сохранять，удобно для отладки и тестирования。
   [[ "${DOCKER_MIGRATE_KEEP_LOG:-0}" != "1" ]] || success=0
   if [[ "$success" == "1" ]]; then
     rm -f "$DM_LOG_FILE" "${DM_REASON_FILE:-}" "${DM_WARN_FILE:-}" "${DM_TIMING_FILE:-}" 2>/dev/null || true
@@ -4602,27 +5162,27 @@ log_finish() {
   fi
 }
 
-# 记录本次失败的原因与建议；只保留第一条，它通常就是根因。
+# Записать причину сбоя и рекомендации；сохранять только первую，обычно это и есть корневая причина。
 fail_reason() {
   local reason="$1" hint="${2:-}"
-  log_line "失败原因：${reason}${hint:+（建议：${hint}）}"
+  log_line "причина сбоя：${reason}${hint:+（совет：${hint}）}"
   [[ -n "${DM_REASON_FILE:-}" ]] || return 0
   if [[ ! -s "$DM_REASON_FILE" ]]; then
     printf '%s\t%s\n' "$reason" "$hint" >"$DM_REASON_FILE" 2>/dev/null || true
   fi
 }
 
-# 读取已记录的失败原因，输出“原因<TAB>建议”。
+# Прочитать зафиксированную причину сбоя，вывод“причина<TAB>совет”。
 fail_reason_read() {
   [[ -n "${DM_REASON_FILE:-}" && -s "$DM_REASON_FILE" ]] || return 1
   head -n1 "$DM_REASON_FILE"
 }
 
-# 屏幕输出：分阶段显示整体进度。主脚本与生成的恢复脚本共用。
+# вывод на экран：Поэтапный показ общего прогресса。общий для главного скрипта и сгенерированного restore。
 #
-# 每个阶段在屏幕上只占一行：进行中时由进度显示原地刷新这一行，完成后
-# 替换为“✓ 结果 · 耗时”。警告单独占一行并汇总到最终结果；细节只写日志。
-# 阶段信息通过环境变量传给子脚本，让它们的进度行带上同一个阶段前缀。
+# Каждый этап — одна строка на экране：Во время работы прогресс обновляет эту строку на месте，после завершения
+# заменить на“✓ результат · длительность”。Предупреждения отдельной строкой и в итоговом результате；детали только в журнал。
+# Информация этапа передаётся дочерним скриптам через переменные окружения，Чтобы строки прогресса имели общий префикс этапа。
 
 screen_is_tty() {
   [[ -t 2 ]]
@@ -4643,17 +5203,17 @@ screen_color() {
   fi
 }
 
-# 当前阶段的前缀，例如“[5/7] 保存镜像”；不在任何阶段内时为空。
+# префикс текущего этапа，например“[5/7] сохранение образов”；Пусто, если не внутри какого-либо этапа。
 stage_prefix() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   printf '[%s/%s] %s' "${DM_STAGE_NUM:-?}" "${DM_STAGE_TOTAL:-?}" "$DM_STAGE_TITLE"
 }
 
-# 进度行开头：阶段前缀加上正在处理的对象。
+# начало строки прогресса：Префикс этапа плюс обрабатываемый объект。
 stage_label() {
   local label="${1:-}" prefix
   prefix="$(stage_prefix)"
-  # 子步骤与阶段同名时不重复显示。
+  # Если подшаг совпадает с этапом — не дублировать название。
   [[ "$label" != "${DM_STAGE_TITLE:-}" ]] || label=""
   if [[ -n "$prefix" && -n "$label" ]]; then
     printf '%s · %s' "$prefix" "$label"
@@ -4676,7 +5236,7 @@ stage_begin() {
   fi
 }
 
-# 阶段内需要提问或列出菜单时，先把阶段标题固定成一整行。
+# Внутри этапа — вопросы или меню，Сначала зафиксировать заголовок этапа целиком в строке。
 stage_hold() {
   screen_is_tty || return 0
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
@@ -4694,7 +5254,7 @@ stage_end() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "完成：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
+  log_line "готово：$(stage_prefix)${summary:+ · ${summary}} · $(format_elapsed "$elapsed")"
   screen_clear_line
   printf '%s %s %s%s\n' "$(stage_prefix)" "$(screen_color '1;32' '✓')" \
     "${summary:+${summary} · }" "$(format_elapsed "$elapsed")" >&2
@@ -4707,7 +5267,7 @@ stage_fail() {
   [[ -n "${DM_STAGE_TITLE:-}" ]] || return 0
   elapsed=$((SECONDS - ${DM_STAGE_STARTED:-$SECONDS}))
   stage_record_timing "$elapsed"
-  log_line "失败：$(stage_prefix)"
+  log_line "сбой：$(stage_prefix)"
   screen_clear_line
   printf '%s %s\n' "$(stage_prefix)" "$(screen_color '1;31' '✗')" >&2
   DM_FAILED_STAGE="$(stage_prefix)"
@@ -4716,9 +5276,9 @@ stage_fail() {
   export DM_STAGE_TITLE
 }
 
-# 警告：屏幕上单独一行，写入日志，并在最终结果中汇总。
+# предупреждение：отдельная строка на экране，запись в журнал，И сводка в итоговом результате。
 warn_user() {
-  log_line "警告：$*"
+  log_line "предупреждение：$*"
   screen_clear_line
   printf '    %s %s\n' "$(screen_color '1;33' '!')" "$*" >&2
   if [[ -n "${DM_WARN_FILE:-}" ]]; then
@@ -4726,18 +5286,18 @@ warn_user() {
   fi
 }
 
-# 错误：写入日志并记录为失败原因；屏幕上的完整说明由最终结果统一给出。
+# ошибка：Записать в лог и зафиксировать как причину сбоя；Полный текст на экране даёт итоговый результат。
 error_user() {
   local reason="$1" hint="${2:-}"
   fail_reason "$reason" "$hint"
   if [[ "${DM_SUMMARY_ARMED:-0}" != "1" ]]; then
     screen_clear_line
     printf '%s %s\n' "$(screen_color '1;31' '✗')" "$reason" >&2
-    [[ -z "$hint" ]] || printf '  建议：%s\n' "$hint" >&2
+    [[ -z "$hint" ]] || printf '  совет：%s\n' "$hint" >&2
   fi
 }
 
-# 最终结果中的“阶段耗时”与“警告”部分。
+# в итоговом результате“время этапов” и “предупреждение”часть。
 print_stage_timings() {
   local title seconds line=""
   [[ -n "${DM_TIMING_FILE:-}" && -s "$DM_TIMING_FILE" ]] || return 0
@@ -4745,93 +5305,91 @@ print_stage_timings() {
     [[ -n "$title" ]] || continue
     line+="${line:+ · }${title} $(format_elapsed "$seconds")"
   done <"$DM_TIMING_FILE"
-  [[ -z "$line" ]] || printf '阶段耗时：%s\n' "$line"
+  [[ -z "$line" ]] || printf 'время этапов：%s\n' "$line"
 }
 
 print_warning_summary() {
   local warning count
   [[ -n "${DM_WARN_FILE:-}" && -s "$DM_WARN_FILE" ]] || return 0
   count="$(awk 'NF' "$DM_WARN_FILE" | wc -l | tr -d ' ')"
-  printf '警告：%s 条\n' "$count"
+  printf 'предупреждение：%s шт.\n' "$count"
   while IFS= read -r warning; do
     [[ -n "$warning" ]] || continue
     printf '  · %s\n' "$warning"
   done < <(awk 'NF && !seen[$0]++' "$DM_WARN_FILE" | head -n 10)
 }
 
-# 失败时的说明：原因、建议、日志位置与最近的日志内容。
+# пояснение при сбое：причина、совет、Расположение лога и последнее содержимое。
 print_failure_details() {
   local reason hint row
   if row="$(fail_reason_read)"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    [[ -z "$reason" ]] || printf '原因：%s\n' "$reason"
-    [[ -z "$hint" ]] || printf '建议：%s\n' "$hint"
+    [[ -z "$reason" ]] || printf 'причина：%s\n' "$reason"
+    [[ -z "$hint" ]] || printf 'совет：%s\n' "$hint"
   fi
   if [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]]; then
-    printf '日志：%s\n' "$DM_LOG_FILE"
-    printf '      反馈问题时请附上这个文件（密钥与密码已自动隐藏），或运行 --diagnose 生成诊断包。\n'
-    printf '最近日志：\n'
+    printf 'журнал：%s\n' "$DM_LOG_FILE"
+    printf '      при обращении в поддержку приложите этот файл（ключи и пароли скрыты），или выполнить --diagnose создать диагностический пакет。\n'
+    printf 'последние записи журнала：\n'
     tail -n 15 "$DM_LOG_FILE" | sed 's/^/  /'
   fi
 }
 
-# 常见错误识别：把 Docker、curl 等工具的英文报错翻译成“原因 + 建议”。
-# 主脚本与生成的恢复脚本共用。
+# Разбор типичных ошибок Docker/curl → «причина + рекомендация».
 
-# 根据错误文本输出“原因<TAB>建议”；无法识别时返回 1。
 explain_error() {
   local text="$1" port
   shopt -s nocasematch
   case "$text" in
     *"port is already allocated"* | *"address already in use"* | *"failed to bind host port"* | *"Bind for "*" failed"*)
       port="$(grep -oE '(Bind for [^ ]*:|host port |0\.0\.0\.0:|\]:)[0-9]+' <<<"$text" | grep -oE '[0-9]+$' | head -n1 || true)"
-      printf '宿主机端口%s已被其他程序占用\t执行 ss -lntp%s 查看占用的进程，停止它或修改端口后重试\n' \
+      printf 'порт хоста%s уже занят другим процессом\tвыполните ss -lntp%s и остановите процесс или смените порт\n' \
         "${port:+ ${port} }" "${port:+ | grep \":${port} \"}"
       ;;
     *"no space left on device"*)
-      printf '磁盘空间不足\t执行 df -h 查看剩余空间，清理后重试（docker system prune 可以清理无用的镜像和容器）\n'
+      printf 'недостаточно места на диске\tсмотрите df -h; при необходимости docker system prune\n'
       ;;
     *"permission denied while trying to connect to the docker"*)
-      printf '当前用户没有访问 Docker 的权限\t请用 root 运行，或用 sudo 运行脚本\n'
+      printf 'нет доступа к Docker от текущего пользователя\tзапустите от root или через sudo\n'
       ;;
     *"cannot connect to the docker daemon"* | *"is the docker daemon running"*)
-      printf 'Docker 服务没有运行\t执行 systemctl start docker 启动 Docker 后重试\n'
+      printf 'служба Docker не запущена\tвыполните systemctl start docker и повторите\n'
       ;;
     *"exec format error"* | *"does not match the detected host platform"* | *"no matching manifest for"*)
-      printf '镜像的 CPU 架构与本机不一致\t请在相同 CPU 架构（如都是 x86_64 或都是 arm64）的服务器之间迁移\n'
+      printf 'архитектура CPU образа не совпадает с этой машиной\tмигрируйте между серверами с одной архитектурой (x86_64 или arm64)\n'
       ;;
     *"pull access denied"* | *"repository does not exist"* | *"manifest unknown"* | *"not found: manifest"*)
-      printf '镜像仓库中找不到该镜像，或需要登录才能拉取\t检查镜像名；私有镜像请先执行 docker login\n'
+      printf 'образ не найден в реестре или нужна авторизация\tпроверьте имя образа; для частных — docker login\n'
       ;;
     *"tls handshake timeout"* | *"i/o timeout"* | *"client.timeout exceeded"* | *"request canceled while waiting"*)
-      printf '连接镜像仓库超时\t检查服务器网络，或为 Docker 配置可用的镜像加速地址后重试\n'
+      printf 'таймаут соединения с реестром образов\tпроверьте сеть или зеркала Docker\n'
       ;;
     *"is already in use by container"*)
-      printf '容器名称已被其他容器占用\t删除或重命名同名容器，或设置 RESTORE_EXISTING=replace\n'
+      printf 'имя контейнера уже занято\tудалите/переименуйте или задайте RESTORE_EXISTING=replace\n'
       ;;
     *"bind source path does not exist"* | *"invalid mount config"*)
-      printf '挂载的宿主机路径不存在\t确认该路径在本机存在后重试\n'
+      printf 'путь bind-монтирования на хосте не существует\tсоздайте путь и повторите\n'
       ;;
     *"could not resolve host"*)
-      printf '无法解析链接中的主机名\t检查链接是否完整、DNS 是否可用\n'
+      printf 'не удалось разрешить имя хоста в ссылке\tпроверьте полноту ссылки и DNS\n'
       ;;
     *"failed to connect"* | *"connection refused"* | *"couldn't connect to server"*)
-      printf '无法连接旧服务器的下载服务\t确认旧服务器上的脚本仍在运行，并检查旧服务器防火墙和云厂商安全组是否放行了下载端口\n'
+      printf 'нет соединения с сервером раздачи на исходном хосте\tубедитесь, что раздача запущена и порт открыт в firewall/security group\n'
       ;;
     *"unhealthy"* | *"did not become healthy"* | *"healthcheck timed out"*)
-      printf '容器启动后健康检查没有通过\t执行 docker logs <容器名> 查看应用日志；启动较慢的服务可以调大 RESTORE_HEALTH_TIMEOUT\n'
+      printf 'контейнер не прошёл healthcheck после запуска\tсмотрите docker logs <имя>; для медленных служб увеличьте RESTORE_HEALTH_TIMEOUT\n'
       ;;
     *"timed out"* | *"connection reset"*)
-      printf '与旧服务器的连接超时或中断\t检查两台服务器之间的网络，以及旧服务器防火墙和安全组设置，然后重试\n'
+      printf 'таймаут или обрыв связи с исходным сервером\tпроверьте сеть и firewall/security group, затем повторите\n'
       ;;
     *"returned error: 404"* | *"404 not found"*)
-      printf '下载地址不存在\t旧服务器可能已经结束传输，或链接没有完整复制；请在旧服务器重新运行备份\n'
+      printf 'адрес скачивания не найден\tраздача могла быть остановлена или ссылка скопирована неполностью; перезапустите раздачу\n'
       ;;
     *"did not remain running"*)
-      printf '容器启动后立即退出\t执行 docker logs <容器名> 查看应用日志\n'
+      printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf '权限不足\t请用 root 或 sudo 运行脚本\n'
+      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
       ;;
     *)
       shopt -u nocasematch
@@ -4841,45 +5399,43 @@ explain_error() {
   shopt -u nocasematch
 }
 
-# 记录失败原因：能识别的报错给出具体原因和建议，否则使用调用方给出的描述。
 fail_with_output() {
   local fallback="$1" output="${2:-}" row reason hint
   if [[ -n "$output" ]] && row="$(explain_error "$output")"; then
     IFS=$'\t' read -r reason hint <<<"$row"
-    error_user "${fallback}：${reason}" "$hint"
+    error_user "${fallback}: ${reason}" "$hint"
   else
-    error_user "$fallback" "${3:-查看下方日志中的最后几行了解详情}"
+    error_user "$fallback" "${3:-смотрите последние строки журнала ниже}"
   fi
 }
 
-# 日志末尾的报错文本，用于在命令失败后识别原因。
 log_tail_text() {
   [[ -n "${DM_LOG_FILE:-}" && -f "$DM_LOG_FILE" ]] || return 0
   tail -n "${1:-30}" "$DM_LOG_FILE" 2>/dev/null || true
 }
 
-# 进度显示与耗时格式化：主脚本与生成的恢复脚本共用。
+# Отображение прогресса и форматирование времени：общий для главного скрипта и сгенерированного restore。
 #
-# 耗时操作统一通过 run_with_progress 执行，后台 watcher 每秒（非终端每 10 秒）
-# 刷新一行：
-#   知道总量时：[5/7] 保存镜像 ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · 剩余约 20 秒
-#   不知道总量：[4/7] 停机并打包数据 · 卷 mysql_data ⠹ 已处理 1.2GB · 45MB/s · 1 分 3 秒
-#   没有字节数：[7/8] 启动服务 · nginx ⠹ 1 分 3 秒
-# 长时间没有进展时追加说明（DM_PROGRESS_HINT），让用户知道程序仍在运行、在等什么。
+# Длительные операции единообразно через run_with_progress выполнение，фон watcher в секунду（не в терминале каждый 10 с）
+# обновлять одну строку：
+#   когда известен общий объём：[5/7] сохранение образов ██████░░░░ 58% · 1.2GB/2.1GB · 45MB/s · осталось около 20 с
+#   когда объём неизвестен：[4/7] остановка и упаковка данных · том mysql_data ⠹ обработано 1.2GB · 45MB/s · 1 мин 3 с
+#   нет числа байт：[7/8] запуск служб · nginx ⠹ 1 мин 3 с
+# При долгом простое — дополнительное пояснение（DM_PROGRESS_HINT），Показать, что программа ещё работает、чего ожидать。
 
 format_elapsed() {
   local seconds="${1:-0}"
   ((seconds < 0)) && seconds=0
   if ((seconds >= 3600)); then
-    printf '%d 小时 %d 分 %d 秒\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
+    printf '%d ч %d мин %d с\n' "$((seconds / 3600))" "$(((seconds % 3600) / 60))" "$((seconds % 60))"
   elif ((seconds >= 60)); then
-    printf '%d 分 %d 秒\n' "$((seconds / 60))" "$((seconds % 60))"
+    printf '%d мин %d с\n' "$((seconds / 60))" "$((seconds % 60))"
   else
-    printf '%d 秒\n' "$seconds"
+    printf '%d с\n' "$seconds"
   fi
 }
 
-# 1536 → 1.5KB；整数部分达到两位后不再保留小数。
+# 1536 → 1.5KB；После двух цифр в целой части дробную не показывать。
 human() {
   local b="${1:-0}"
   [[ "$b" =~ ^[0-9]+$ ]] || b=0
@@ -4901,8 +5457,8 @@ progress_file_size() {
   stat -c %s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0
 }
 
-# 当前已处理字节数。spec 为空时没有字节数；"count:路径" 读取计数文件
-# （由 progress_meter 写入）；其他情况视为正在增长的输出文件。
+# Текущее число обработанных байт。spec Если пусто — без счётчика байт；"count:путь" читать файл счётчика
+# （  progress_meter запись）；Иначе считать выходной файл растущим。
 progress_current() {
   local spec="${1:-}" value
   case "$spec" in
@@ -4916,8 +5472,8 @@ progress_current() {
   esac
 }
 
-# 总字节数。可以是数字，也可以是 "header:路径"：从 curl -D 写出的响应头中
-# 读取 Content-Length（下载开始前未知，开始后才能确定）。
+# общее число байт。может быть числом，может также быть "header:путь"： из  curl -D в записанных заголовках ответа
+# чтение Content-Length（неизвестно до начала скачивания，можно определить только после старта）。
 progress_total() {
   local spec="${1:-0}" value
   case "$spec" in
@@ -4931,8 +5487,8 @@ progress_total() {
   echo "$value"
 }
 
-# 在管道中计数：原样转发标准输入到标准输出，并把累计字节数写入计数文件。
-# 没有 python3 时退化为 cat（只是不显示字节数）。
+# подсчёт в конвейере：Пробросить stdin в stdout без изменений，И записать накопленные байты в файл счётчика。
+# нет python3 при этом деградирует до cat（Просто не показывать байты）。
 progress_meter() {
   local count_file="${1:-}"
   if [[ -z "$count_file" || "$count_file" == /dev/null ]] || ! command -v python3 >/dev/null 2>&1; then
@@ -4972,9 +5528,9 @@ progress_bar() {
   printf '%s%s' "${bar// /█}" "${empty// /░}"
 }
 
-# 生成一行进度文字（不含换行）。保持纯函数，便于单元测试。
-#   label current total elapsed [rate 字节/秒] [spinner] [hint]
-# 只在确实知道总量时显示百分比，避免用“假进度条”误导用户。
+# Сформировать строку прогресса（без переводов строк）。сохранять чистую функцию，удобно для модульных тестов。
+#   label current total elapsed [rate байт/с] [spinner] [hint]
+# Проценты только когда известен полный объём，избегать использования“ложный индикатор прогресса”вводит пользователя в заблуждение。
 progress_render() {
   local label="$1" current="${2:-0}" total="${3:-0}" elapsed="${4:-0}"
   local rate="${5:-0}" spinner="${6:-}" hint="${7:-}"
@@ -4986,22 +5542,22 @@ progress_render() {
   if ((total > 0)); then
     ((current <= total)) || current=$total
     percent=$((current * 100 / total))
-    # 总量是估算值时，在命令真正结束前不显示 100%。
+    # когда общий объём — оценка，Не показывать до реального завершения команды 100%。
     ((percent < 100)) || percent=99
     line="${label} $(progress_bar "$percent") ${percent}% · $(human "$current")/$(human "$total")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     if ((rate > 0 && total > current)); then
       remaining=$(((total - current) / rate))
       if ((remaining > 0)); then
-        line+=" · 剩余约 $(format_elapsed "$remaining")"
+        line+=" · осталось около $(format_elapsed "$remaining")"
       else
-        line+=" · 即将完成"
+        line+=" · скоро завершится"
       fi
     else
       line+=" · $(format_elapsed "$elapsed")"
     fi
   elif ((current > 0)); then
-    line="${label}${spinner:+ ${spinner}} 已处理 $(human "$current")"
+    line="${label}${spinner:+ ${spinner}} обработано $(human "$current")"
     ((rate == 0)) || line+=" · $(human "$rate")/s"
     line+=" · $(format_elapsed "$elapsed")"
   else
@@ -5012,8 +5568,8 @@ progress_render() {
 }
 
 progress_tty_draw() {
-  # 用一次写入覆盖旧内容，再清除新内容右侧的残留；不要先输出一整行空格，
-  # 否则 SSH 或刷新较慢的终端会把中间空帧显示成闪烁。
+  # Одной записью перезаписать старое содержимое，И убрать остатки справа от нового содержимого；Не выводить сначала целую строку пробелов，
+  # иначе SSH Медленный терминал может показывать промежуточные пустые кадры как мерцание。
   printf '\r%s\033[K' "$1" >&2
 }
 
@@ -5021,15 +5577,15 @@ progress_tty_clear() {
   printf '\r\033[K' >&2
 }
 
-# 命令失败只记日志：失败原因由阶段结果与最终结果统一说明，避免屏幕上重复报错。
+# При сбое команды — только в лог：Причину сбоя единообразно описывают этап и итоговый результат，Избежать повторных ошибок на экране。
 progress_finish() {
   local label="$1" rc="$2" elapsed="$3" current="${4:-0}"
   ((rc != 0)) || return 0
   [[ "$current" =~ ^[0-9]+$ ]] || current=0
-  log_line "失败：${label}（退出码 ${rc}，耗时 $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，已处理 %s' "$(human "$current")")）"
+  log_line "сбой：${label}（код выхода ${rc}，длительность $(format_elapsed "$elapsed")$( ((current == 0)) || printf '，обработано %s' "$(human "$current")")）"
 }
 
-# 逐个处理对象时（如扫描容器）在阶段行里显示“第几个/共几个”。
+# при поочерёдной обработке объектов（например сканирование контейнеров）показывать в строке этапа“какой по счёту/всего сколько”。
 progress_count() {
   local label="$1" current="$2" total="$3" item="${4:-}"
   local line
@@ -5037,19 +5593,19 @@ progress_count() {
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$line")"
   elif ((current == total || current % 20 == 0)); then
-    printf '[进度] %s\n' "$(stage_label "$line")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$line")" >&2
   fi
 }
 
-# 不在 run_with_progress 中的等待循环（如健康检查）用它刷新阶段行。
-# 非终端时每 10 秒最多输出一行，避免刷屏。
+# не в / отсутствует run_with_progress цикл ожидания в（например healthcheck）им обновлять строку этапа。
+# в не-терминале каждые 10 не чаще одной строки в секунду，избегать засорения экрана。
 progress_note() {
   local text="$1" now=$SECONDS
   if [[ -t 2 ]]; then
     progress_tty_draw "$(stage_label "$text")"
   elif ((now - ${DM_LAST_NOTE_AT:--100} >= 10)); then
     DM_LAST_NOTE_AT=$now
-    printf '[进度] %s\n' "$(stage_label "$text")" >&2
+    printf '[прогресс] %s\n' "$(stage_label "$text")" >&2
   fi
 }
 
@@ -5069,8 +5625,8 @@ progress_watch() {
   fi
   [[ "$interval" =~ ^[1-9][0-9]*$ ]] || interval=10
   [[ "$stall" =~ ^[1-9][0-9]*$ ]] || stall=30
-  # watcher 被主流程终止时，也必须立即终止其 sleep 子进程。否则 sleep 会继续
-  # 持有命令替换/进程替换的管道，使已经完成的步骤一直等到 interval 到期。
+  # watcher при остановке основным процессом，Немедленно завершить и его sleep дочерний процесс。иначе sleep будет продолжаться
+  # удерживать подстановку команды/конвейер с подстановкой процесса，Дождаться уже завершённых шагов interval истечение срока。
   trap '
     if [[ -n "${timer_pid:-}" ]]; then
       kill "$timer_pid" 2>/dev/null || true
@@ -5079,8 +5635,8 @@ progress_watch() {
     exit 0
   ' TERM INT HUP
   while kill -0 "$owner_pid" 2>/dev/null; do
-    # timer 不需要任何标准流；显式断开可避免它延长调用方管道的生命周期。
-    # stdin 重定向用于关闭继承的管道，不是供 sleep 读取。
+    # timer Стандартные потоки не нужны；Явное закрытие не даёт продлить жизнь pipe вызывающей стороны。
+    # stdin Перенаправление закрывает унаследованный pipe，не предназначен для sleep чтение。
     # shellcheck disable=SC2217
     sleep "$interval" </dev/null >/dev/null 2>&1 &
     timer_pid=$!
@@ -5090,7 +5646,7 @@ progress_watch() {
     current="$(progress_current "$spec")"
     total="$(progress_total "$total_spec")"
     elapsed=$((SECONDS - started))
-    # 速度取指数平滑，避免网络抖动时数字跳得太厉害。
+    # скорость по экспоненциальному сглаживанию，Чтобы при дёргании сети цифры не прыгали слишком сильно。
     if ((SECONDS > last_time)); then
       sample=$(((current - last_bytes) / (SECONDS - last_time)))
       ((sample >= 0)) || sample=0
@@ -5101,7 +5657,7 @@ progress_watch() {
     last_time=$SECONDS
     hint=""
     if ((SECONDS - changed_at >= stall)); then
-      hint="${DM_PROGRESS_HINT:-仍在进行，请耐心等待}"
+      hint="${DM_PROGRESS_HINT:-ещё выполняется，пожалуйста, подождите}"
     fi
     spinner="${frames[$((tick % 10))]}"
     tick=$((tick + 1))
@@ -5109,18 +5665,18 @@ progress_watch() {
       line="$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "$spinner" "$hint")"
       progress_tty_draw "$line"
     else
-      printf '[进度] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
+      printf '[прогресс] %s\n' "$(progress_render "$(stage_label "$label")" "$current" "$total" "$elapsed" "$rate" "" "$hint")" >&2
     fi
   done
   trap - TERM INT HUP
 }
 
-# 运行命令并显示进度。spec/total 的含义见 progress_current / progress_total。
+# Выполнить команду и показать прогресс。spec/total значение см. progress_current / progress_total。
 run_with_progress() {
   local label="$1" spec="$2" total="$3"
   shift 3
   local started=$SECONDS watcher_pid rc current=0 restore_errexit=0
-  log_line "开始：${label}"
+  log_line "старт：${label}"
   case $- in *e*) restore_errexit=1 ;; esac
   progress_watch "$label" "$spec" "$total" "$started" "$$" &
   watcher_pid=$!
@@ -5131,7 +5687,7 @@ run_with_progress() {
   kill "$watcher_pid" 2>/dev/null || true
   wait "$watcher_pid" 2>/dev/null || true
   if [[ -t 2 ]]; then
-    # 回到阶段行，不留下已完成子步骤的进度文字。
+    # вернуться к строке этапа，Не оставлять текст прогресса завершённых подшагов。
     if [[ -n "${DM_STAGE_TITLE:-}" ]]; then
       progress_tty_draw "$(stage_prefix) …"
     else
@@ -5140,7 +5696,7 @@ run_with_progress() {
   fi
   current="$(progress_current "$spec")"
   progress_finish "$label" "$rc" "$((SECONDS - started))" "$current"
-  ((rc != 0)) || log_line "完成：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
+  ((rc != 0)) || log_line "готово：${label} · $(format_elapsed "$((SECONDS - started))")$( ((current == 0)) || printf ' · %s' "$(human "$current")")"
   return "$rc"
 }
 
@@ -5162,7 +5718,7 @@ progress_capture_stdout() {
   "$@" >"$outfile"
 }
 
-# 挂载路径判断：重叠检测、宿主机系统路径与软链接解析。主脚本与恢复脚本共用。
+# определение пути монтирования：обнаружение пересечений、Системные пути хоста и разрешение symlink。Общее для главного и restore-скриптов。
 
 mount_paths_overlap() {
   local left="$1" right="$2"
@@ -5172,9 +5728,9 @@ mount_paths_overlap() {
   [[ "$left" == "$right" || "$left" == "${right}/"* || "$right" == "${left}/"* ]]
 }
 
-# 宿主机系统路径只在目标端重建挂载关系，不迁移其内容：这些路径属于宿主机
-# 本身（时区、DNS、内核模块、伪文件系统等），覆盖目标端会破坏新服务器。
-# 第一组匹配自身及其子路径；第二组是只在完全相同时才算系统路径的大目录。
+# Системные пути хоста на целевой стороне — только пересобрать mount，не переносить его содержимое：Эти пути относятся к хосту
+# сам по себе（часовой пояс、DNS、модуль ядра、псевдо-ФС и т.д.），Перезапись на целевой стороне разрушит новый сервер。
+# Первая группа — сам путь и все вложенные；Вторая группа — крупные каталоги, считающиеся системными путями только при полном совпадении。
 SYSTEM_BIND_PREFIXES=(
   /proc /sys /dev /run /var/run /boot /lib/modules /usr/lib/modules
   /var/lib/docker /var/lib/containerd /var/log /etc/docker /etc/systemd
@@ -5200,8 +5756,8 @@ bind_path_is_system() {
   return 1
 }
 
-# bind 源本身是软链接时（如 /srv/app -> /data/app），Docker 挂载的是链接目标。
-# 返回真实路径，供备份真实数据；无法解析时原样返回。
+# bind Когда источник — символьная ссылка（например /srv/app -> /data/app），Docker Смонтирована цель ссылки。
+# вернуть реальный путь，для резервного копирования реальных данных；При невозможности разбора — вернуть как есть。
 bind_resolve_source() {
   local path="$1" resolved=""
   if [[ -L "$path" ]]; then
@@ -5210,14 +5766,14 @@ bind_resolve_source() {
   printf '%s\n' "${resolved:-$path}"
 }
 
-# 迁移包结构：校验清单、manifest 与归档安全检查、恢复结果统计。
+# структура пакета миграции：контрольный список проверки、manifest и проверка безопасности архива、статистика результатов восстановления。
 
 json_array_from_lines() {
   if [[ $# -eq 0 ]]; then
     echo '[]'
     return 0
   fi
-  # 过滤空行，避免空数组被序列化成 [""]。
+  # отфильтровать пустые строки，Избежать сериализации пустого массива в [""]。
   printf '%s\n' "$@" | awk 'NF' | jq -R . | jq -cs .
 }
 
@@ -5230,7 +5786,7 @@ generate_bundle_checksums() {
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     digest="$(sha256_file "$file")" || {
-      RED "[ERR] 系统缺少 SHA-256 工具（sha256sum/shasum/openssl）。"
+      RED "[ERR] в системе отсутствует SHA-256 утилита（sha256sum/shasum/openssl）。"
       return 1
     }
     printf '%s\t%s\n' "$digest" "$rel" >>"$manifest"
@@ -5243,39 +5799,39 @@ verify_bundle_checksums() {
   local expected rel file actual count=0
   local -A verified_paths=()
   [[ -f "$manifest" ]] || {
-    RED "[ERR] 迁移包缺少 checksums.sha256。"
+    RED "[ERR] в пакете миграции отсутствует checksums.sha256。"
     return 1
   }
   while IFS=$'\t' read -r expected rel; do
     [[ -n "$expected" && -n "$rel" ]] || continue
     case "$rel" in
       /* | .. | ../* | */../* | */..)
-        RED "[ERR] 校验清单含危险路径：$rel"
+        RED "[ERR] Контрольный список содержит опасные пути：$rel"
         return 1
         ;;
     esac
     file="${bundle_dir}/${rel}"
     [[ -f "$file" ]] || {
-      RED "[ERR] 迁移包缺少文件：$rel"
+      RED "[ERR] в пакете миграции отсутствует файл：$rel"
       return 1
     }
     actual="$(sha256_file "$file")" || return 1
     [[ "$actual" == "$expected" ]] || {
-      RED "[ERR] 文件完整性校验失败：$rel"
+      RED "[ERR] Проверка целостности файла не пройдена：$rel"
       return 1
     }
     verified_paths["$rel"]=1
     count=$((count + 1))
   done <"$manifest"
   ((count > 0)) || {
-    RED "[ERR] 校验清单为空。"
+    RED "[ERR] список проверки пуст。"
     return 1
   }
   while IFS= read -r -d '' file; do
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     if [[ -z "${verified_paths["$rel"]+present}" ]]; then
-      RED "[ERR] 迁移包含未纳入校验清单的文件：$rel"
+      RED "[ERR] Миграция включает файлы вне контрольного списка：$rel"
       return 1
     fi
   done < <(find "$bundle_dir" -type f -print0)
@@ -5327,15 +5883,15 @@ bundle_manifest_is_safe() {
 archive_layout_is_safe() {
   local archive="$1"
   local entry
-  # 在同一次成员列表扫描中同时确认归档可读并校验路径；pipefail 会保留 tar
-  # 解压列表失败的状态，避免为了取得退出码再完整解压一遍 gzip 流。
+  # В одном проходе по списку членов архива одновременно проверить читаемость и пути；pipefail будет сохранено tar
+  # Состояние при сбое распаковки списка，Чтобы не распаковывать целиком ради кода выхода gzip поток。
   tar -tzf "$archive" 2>/dev/null |
     while IFS= read -r entry; do
       case "$entry" in
         /* | .. | ../* | */../* | */..) exit 1 ;;
       esac
     done || return 1
-  # 顶层迁移包不需要符号链接或硬链接；拒绝它们可避免解压路径绕过。
+  # Верхний пакет миграции не должен содержать symlink или hard link；Отклонение не даёт обойти путь распаковки。
   ! tar -tvzf "$archive" | awk 'substr($1,1,1) ~ /^[lh]$/ { bad=1 } END { exit bad ? 0 : 1 }'
 }
 
@@ -5391,7 +5947,7 @@ collect_restore_result_metrics() {
     "$total" "$running" "$paused" "$stopped" "$missing" "$volumes" "$binds"
 }
 
-# 容器改名与网络重连：单容器恢复脚本与恢复事务共用，供失败时还原旧容器。
+# Переименование контейнера и переподключение сети：Скрипт одного контейнера общий с транзакцией восстановления，Для отката к старым контейнерам при сбое。
 
 rename_container_with_retry() {
   local old_name="$1" new_name="$2"
@@ -5432,8 +5988,8 @@ restore_container_networks() {
   done < <(jq -c 'to_entries[]?' "$metadata_file")
 }
 
-# Compose 在 com.docker.compose.project.config_files 标签里用逗号连接多个配置
-# 文件（-f a.yml -f b.yml）。没有逗号时兼容按冒号分隔的旧写法（COMPOSE_FILE）。
+# Compose  в  com.docker.compose.project.config_files В label несколько конфигов через запятую
+# файл（-f a.yml -f b.yml）。Без запятой поддерживается старый формат с двоеточием（COMPOSE_FILE）。
 compose_config_files_split() {
   local raw="$1" sep=","
   [[ -n "$raw" ]] || return 0
@@ -5443,9 +5999,9 @@ compose_config_files_split() {
   printf '%s\n' "${parts[@]}" | awk 'NF'
 }
 
-# 等待健康检查的最长时间：至少是 RESTORE_HEALTH_TIMEOUT（默认 60 秒），并且要
-# 够容器自己的健康检查跑完第一次。有的镜像每 60 秒才检查一次（如 Vaultwarden），
-# 固定等 60 秒会在第一次检查出结果之前就判定超时。
+# Максимальное время ожидания healthcheck：как минимум RESTORE_HEALTH_TIMEOUT（по умолчанию 60 с），и необходимо
+# Дождаться первого прохода healthcheck контейнера。у некоторых образов каждые 60 проверять раз в несколько секунд（например Vaultwarden），
+# фиксированное и т.д. 60 Секунды до первого ответа проверки будут считаться таймаутом。
 health_wait_seconds() {
   local base="${1:-60}" needed
   shift
@@ -5464,16 +6020,16 @@ health_wait_seconds() {
   printf '%s\n' "$needed"
 }
 
-# 迁移前预检：在下载迁移包、改动新服务器之前，根据迁移计划找出会让迁移失败的问题。
+# префлайт миграции：при скачивании пакета миграции、До изменений на новом сервере，По плану миграции найти проблемы, из‑за которых миграция провалится。
 #
-# 问题分三级：
-#   info  只提示，不停下（如 Docker 版本较旧）
-#   ask   会导致迁移失败但可以处理，停下来让用户针对性地选择（如端口被占用）
-#   stop  无法继续（如 CPU 架构不同）
-# 用户的选择写进“恢复决定”文件（JSON），恢复脚本按它执行：换端口、跳过项目、
-# 改为自动分配 IP 等。检查逻辑用 python3 实现（新服务器恢复时本来就需要它）。
+# проблемы трёх уровней：
+#   info  только уведомление，без остановки（например Docker версия устарела）
+#   ask   Миграция провалится, но это можно обработать，Остановиться, чтобы пользователь выбрал целенаправленно（если порт занят）
+#   stop  невозможно продолжить（например CPU архитектура отличается）
+# выбор пользователя записывается в“решения восстановления”файл（JSON），Restore-скрипт выполняет по нему：сменить порт、пропустить проект、
+# переключить на автоназначение IP  и т.д.。для логики проверки python3 реализация（На новом сервере при восстановлении это и так нужно）。
 
-# 输出检查结果 JSON：{"issues": [...], "summary": {...}}。
+# вывести результат проверки JSON：{"issues": [...], "summary": {...}}。
 preflight_collect() {
   local plan="$1" decisions="$2" base_dir="$3"
   python3 - "$plan" "$decisions" "$base_dir" <<'PREFLIGHT_PY'
@@ -5513,7 +6069,7 @@ def human(n):
 
 
 def cjk_spaced(text):
-    """中文排版：与英文或数字相邻时加一个空格，与中文或全角符号相邻时不加。"""
+    """китайская вёрстка текста：Пробел рядом с латиницей или цифрами，Рядом с китайским или полноширинными символами — без пробела。"""
     if not text:
         return text
     left = " " if ord(text[0]) < 128 and text[0].isalnum() else ""
@@ -5558,7 +6114,7 @@ plan_names = {c["name"] for c in containers}
 used_volumes = {v for c in containers for v in c.get("volumes", [])}
 used_binds = {b for c in containers for b in c.get("binds", [])}
 
-# ---------- Docker 环境 ----------
+# ---------- Docker окружение ----------
 rc, out = run(["docker", "info", "--format", "{{json .}}"])
 try:
     info = json.loads(out) if rc == 0 else {}
@@ -5571,8 +6127,8 @@ src_arch = plan.get("source", {}).get("arch", "")
 dst_arch = info.get("Architecture", "") or os.uname().machine
 if src_arch and dst_arch and arch_alias.get(src_arch, src_arch) != arch_alias.get(dst_arch, dst_arch):
     add("stop", "arch",
-        "两台服务器的 CPU 类型不同：旧服务器是 %s，新服务器是 %s" % (src_arch, dst_arch),
-        "容器镜像只能在相同 CPU 类型的服务器上运行，请换一台和旧服务器相同类型的服务器")
+        "двух серверов CPU разный тип：исходный сервер — %s，новый сервер — %s" % (src_arch, dst_arch),
+        "Образ контейнера можно запускать только на CPU сервере того же типа，Используйте новый сервер того же типа, что и старый")
 
 
 def version_tuple(v):
@@ -5584,25 +6140,25 @@ src_ver = plan.get("source", {}).get("docker", "")
 dst_ver = info.get("ServerVersion", "")
 if version_tuple(src_ver) and version_tuple(dst_ver) and version_tuple(dst_ver) < version_tuple(src_ver):
     add("info", "docker_version",
-        "新服务器的 Docker（%s）比旧服务器（%s）旧，一般不影响迁移" % (dst_ver, src_ver))
+        "нового сервера Docker（%s）чем на исходном сервере（%s）старый，обычно не влияет на миграцию" % (dst_ver, src_ver))
 
 if any(c.get("project") for c in containers):
     has_plugin = run(["docker", "compose", "version"])[0] == 0
     if not has_plugin and not shutil.which("docker-compose"):
         add("stop", "compose",
-            "要迁移 Compose 项目，但新服务器没有安装 Docker Compose",
-            "先安装 Docker Compose（例如 apt install docker-compose-plugin）再重试")
+            "для миграции Compose проект，Но на новом сервере не установлено Docker Compose",
+            "сначала установить Docker Compose（например apt install docker-compose-plugin）повторите снова")
 
 runtimes = set((info.get("Runtimes") or {}).keys())
 for c in containers:
     rt = c.get("runtime", "")
     if rt and rt != "runc" and runtimes and rt not in runtimes:
-        add("stop", "runtime", "容器 %s 需要 %s 运行环境，新服务器没有安装" % (c["name"], rt),
-            "先在新服务器安装它（例如 NVIDIA 显卡需要安装 NVIDIA Container Toolkit）再重试")
+        add("stop", "runtime", "контейнер %s нужно %s runtime，на новом сервере не установлено" % (c["name"], rt),
+            "Сначала установите на новом сервере（например NVIDIA для GPU нужна установка NVIDIA Container Toolkit）повторите снова")
     for dev in c.get("devices", []):
         if dev and not os.path.exists(dev):
-            add("stop", "device", "容器 %s 需要设备 %s，新服务器上没有" % (c["name"], dev),
-                "确认新服务器有这个硬件并已安装驱动")
+            add("stop", "device", "контейнер %s требуется устройство %s，на новом сервере нет" % (c["name"], dev),
+                "Убедиться, что на новом сервере есть это железо и установлен драйвер")
 
 volume_plugins = set((info.get("Plugins") or {}).get("Volume") or [])
 for v in plan.get("volumes", []):
@@ -5610,22 +6166,22 @@ for v in plan.get("volumes", []):
         continue
     driver = v.get("driver", "local")
     if driver != "local" and volume_plugins and driver not in volume_plugins:
-        add("stop", "volume_plugin", "数据卷 %s 使用 %s 插件存储，新服务器没有安装这个插件" % (v["name"], driver),
-            "先在新服务器安装 %s 卷插件再重试" % driver)
+        add("stop", "volume_plugin", "том данных %s использовать %s хранилище плагинов，На новом сервере не установлен этот plugin" % (v["name"], driver),
+            "Сначала установите на новом сервере %s повторите после плагина томов" % driver)
 
 mem_total = info.get("MemTotal") or 0
 mem_need = sum(int(c.get("memory") or 0) for c in containers)
 if mem_total and mem_need > mem_total:
-    add("info", "memory", "容器设置的内存上限合计 %s，超过新服务器的内存 %s，内存紧张时容器可能被系统结束"
+    add("info", "memory", "Суммарный лимит памяти контейнеров %s，Превышает объём памяти нового сервера %s，При нехватке памяти контейнер может быть убит системой"
         % (human(mem_need), human(mem_total)))
 
-# ---------- 磁盘空间 ----------
+# ---------- место на диске ----------
 sizes = plan.get("sizes", {})
 bundle = int(sizes.get("bundle") or 0)
 kept_volume_bytes = sum(int(v.get("bytes") or 0) for v in plan.get("volumes", [])
                         if v["name"] in keep_volumes or v["name"] not in used_volumes)
 docker_need = int(sizes.get("images") or 0) + int(sizes.get("volumes") or 0) - kept_volume_bytes
-# 在已解压的迁移包里手动恢复时，下载和解压所需空间已经用掉了，不再计算。
+# При ручном восстановлении в уже распакованном пакете，Место уже занято загрузкой и распаковкой，больше не вычислять。
 skip_base = os.environ.get("PREFLIGHT_SKIP_BASE_DISK") == "1"
 if skip_base:
     bundle = 0
@@ -5633,26 +6189,26 @@ base_need = 2 * bundle
 base_free, base_dev = free_bytes(base_dir)
 root_free, root_dev = free_bytes(info.get("DockerRootDir") or "/var/lib/docker")
 if base_free is not None and root_free is not None and base_dev == root_dev:
-    # 同一块磁盘：解压出的迁移包与加载后的镜像、数据卷会同时存在。
+    # тот же диск：Распакованный пакет и загруженные образы、Volume будут существовать одновременно。
     total = max(base_need, bundle + docker_need)
     if base_free < total:
         add("ask", "disk_base",
-            "磁盘空间不够：迁移需要约 %s，%s 所在磁盘只剩 %s" % (human(total), base_dir, human(base_free)),
-            "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件",
+            "недостаточно места на диске：для миграции нужно примерно %s，%s на диске осталось %s" % (human(total), base_dir, human(base_free)),
+            "освободите диск и проверьте снова，или укажите другой каталог с большим свободным местом для скачивания",
             need=total, free=base_free)
     elif base_free < total * 1.2:
-        add("info", "disk_tight", "磁盘空间偏紧：迁移需要约 %s，剩余 %s" % (human(total), human(base_free)))
+        add("info", "disk_tight", "мало места на диске：для миграции нужно примерно %s，остаток %s" % (human(total), human(base_free)))
 else:
     if base_free is not None and base_free < base_need:
         add("ask", "disk_base",
-            "磁盘空间不够：下载和解压需要约 %s，%s 所在磁盘只剩 %s" % (human(base_need), base_dir, human(base_free)),
-            "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件",
+            "недостаточно места на диске：Загрузка и распаковка займут около %s，%s на диске осталось %s" % (human(base_need), base_dir, human(base_free)),
+            "освободите диск и проверьте снова，или укажите другой каталог с большим свободным местом для скачивания",
             need=base_need, free=base_free)
     root = info.get("DockerRootDir") or "/var/lib/docker"
     if root_free is not None and root_free < docker_need:
         add("ask", "disk_docker",
-            "磁盘空间不够：Docker 存放镜像和数据卷需要约 %s，%s 所在磁盘只剩 %s" % (human(docker_need), root, human(root_free)),
-            "清理磁盘后重新检查（docker system prune 可以清理不用的镜像和容器）",
+            "недостаточно места на диске：Docker Для образов и volume нужно около %s，%s на диске осталось %s" % (human(docker_need), root, human(root_free)),
+            "освободите диск и проверьте снова（docker system prune Можно очистить неиспользуемые образы и контейнеры）",
             need=docker_need, free=root_free)
 
 for b in plan.get("binds", []):
@@ -5662,10 +6218,10 @@ for b in plan.get("binds", []):
     free, _ = free_bytes(b["host"])
     if free is not None and need and free < need:
         add("ask", "disk_bind",
-            "磁盘空间不够：目录 %s 需要约 %s，所在磁盘只剩 %s" % (b["host"], human(need), human(free)),
-            "清理这块磁盘后重新检查", need=need, free=free)
+            "недостаточно места на диске：каталог %s требуется примерно %s，на диске осталось %s" % (b["host"], human(need), human(free)),
+            "Освободите место на диске и проверьте снова", need=need, free=free)
 
-# ---------- 已有的同名容器、Compose 项目、数据卷 ----------
+# ---------- уже существующего одноимённого контейнера、Compose проект、том данных ----------
 rc, out = run(["docker", "ps", "-a", "--format",
                '{{.Names}}\t{{.Label "com.docker.compose.project"}}\t{{.Ports}}'])
 existing = {}
@@ -5680,18 +6236,18 @@ for c in containers:
     if c.get("project") or c["name"] not in existing or c["name"] in replace_containers:
         continue
     if policy == "fail":
-        add("stop", "existing_container", "新服务器上已经有同名容器 %s（RESTORE_EXISTING=fail 不允许替换）" % c["name"],
-            "删除这个容器，或改用 RESTORE_EXISTING=replace")
+        add("stop", "existing_container", "на новом сервере уже есть контейнер с таким именем %s（RESTORE_EXISTING=fail замена запрещена）" % c["name"],
+            "удалить этот контейнер，или используйте RESTORE_EXISTING=replace")
     elif policy not in ("replace", "skip"):
-        add("ask", "existing_container", "新服务器上已经有同名容器 %s" % c["name"], container=c["name"])
+        add("ask", "existing_container", "на новом сервере уже есть контейнер с таким именем %s" % c["name"], container=c["name"])
 for project in sorted({c["project"] for c in containers if c.get("project")}):
     if project not in existing_projects or project in replace_projects:
         continue
     if policy == "fail":
-        add("stop", "existing_project", "新服务器上已经有同名的 Compose 项目 %s（RESTORE_EXISTING=fail 不允许替换）" % project,
-            "删除这个项目的容器，或改用 RESTORE_EXISTING=replace")
+        add("stop", "existing_project", "на новом сервере уже есть одноимённый Compose проект %s（RESTORE_EXISTING=fail замена запрещена）" % project,
+            "Удалить контейнеры этого проекта，или используйте RESTORE_EXISTING=replace")
     elif policy not in ("replace", "skip"):
-        add("ask", "existing_project", "新服务器上已经有同名的 Compose 项目 %s" % project, project=project)
+        add("ask", "existing_project", "на новом сервере уже есть одноимённый Compose проект %s" % project, project=project)
 
 for v in plan.get("volumes", []):
     if v["name"] not in used_volumes or v["name"] in keep_volumes:
@@ -5705,11 +6261,11 @@ for v in plan.get("volumes", []):
         continue
     if (cur.get("Driver") or "local") != v.get("driver", "local") or (cur.get("Options") or {}) != (v.get("opts") or {}):
         add("ask", "volume_mismatch",
-            "新服务器已有同名数据卷 %s，但它的存储方式和旧服务器不同" % v["name"], volume=v["name"])
+            "На новом сервере уже есть volume с тем же именем %s，Но способ хранения отличается от старого сервера" % v["name"], volume=v["name"])
     else:
-        add("info", "volume_replace", "数据卷 %s 已存在，迁移的数据会替换它（失败时自动还原）" % v["name"])
+        add("info", "volume_replace", "том данных %s уже существует，Перенесённые данные его заменят（при сбое автоматически откатывается）" % v["name"])
 
-# ---------- 网络 ----------
+# ---------- сеть ----------
 target_nets = {}
 rc, out = run(["docker", "network", "ls", "-q"])
 ids = out.split()
@@ -5732,7 +6288,7 @@ for name, net in plan_nets.items():
     if name not in used_nets or name in ("bridge", "host", "none") or net.get("compose"):
         continue
     if net.get("driver") in ("macvlan", "ipvlan"):
-        add("info", "macvlan", "网络 %s 使用 %s，需要新服务器的网卡名称和旧服务器一致" % (name, net["driver"]))
+        add("info", "macvlan", "сеть %s использовать %s，Нужно, чтобы имя сетевой карты на новом сервере совпадало со старым" % (name, net["driver"]))
     if name in reuse_network or name in auto_subnet:
         continue
     wanted = [s for s in net.get("subnets", []) if s]
@@ -5740,8 +6296,8 @@ for name, net in plan_nets.items():
         have = target_nets[name]
         if sorted(have["subnets"]) != sorted(wanted) or have["driver"] != net.get("driver", "bridge"):
             add("ask", "network_mismatch",
-                "新服务器已有同名网络 %s，但网段不同（旧服务器 %s，新服务器 %s）"
-                % (name, "、".join(wanted) or "自动", "、".join(have["subnets"]) or "自动"), network=name)
+                "На новом сервере уже есть сеть с таким именем %s，но подсеть другая（исходный сервер %s，новый сервер %s）"
+                % (name, "、".join(wanted) or "авто", "、".join(have["subnets"]) or "авто"), network=name)
         continue
     for subnet in wanted:
         try:
@@ -5758,7 +6314,7 @@ for name, net in plan_nets.items():
                     pass
         if clash:
             add("ask", "subnet_conflict",
-                "网络 %s 要用的网段 %s 和新服务器上的网络 %s（%s）重叠" % (name, subnet, clash[0], clash[1]),
+                "сеть %s подсеть для использования %s И сеть на новом сервере %s（%s）перекрытие" % (name, subnet, clash[0], clash[1]),
                 network=name)
             break
 
@@ -5770,10 +6326,10 @@ for c in containers:
             continue
         holder = target_nets.get(name, {}).get("ips", {}).get(ip)
         if holder and holder != c["name"] and holder not in plan_names:
-            add("ask", "ip_conflict", "网络 %s 中的 IP %s 已被容器 %s 使用，容器 %s 需要它" % (name, ip, holder, c["name"]),
+            add("ask", "ip_conflict", "сеть %s  в  IP %s занят контейнером %s использовать，контейнер %s он необходим" % (name, ip, holder, c["name"]),
                 container=c["name"], network=name)
 
-# ---------- 端口 ----------
+# ---------- порт ----------
 WILD = {"", "0.0.0.0", "::", "*", "[::]"}
 
 
@@ -5797,7 +6353,7 @@ def parse_listeners():
             proc = ""
             m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
             if m:
-                proc = "%s（进程 %s）" % (m.group(1), m.group(2))
+                proc = "%s（процесс %s）" % (m.group(1), m.group(2))
             if port.isdigit():
                 found.append((proto, host, port, proc))
     return tool, found
@@ -5813,12 +6369,12 @@ for cname, e in existing.items():
 def port_holder(proto, host_ip, port):
     owner = docker_ports.get((proto, port))
     if owner:
-        return "容器 %s" % owner, owner
+        return "контейнер %s" % owner, owner
     for p, host, lport, proc in listeners:
         if p == proto and lport == port and (host_ip in WILD or host in WILD or host == host_ip):
             if "docker-proxy" in proc:
                 continue
-            return proc or "其他程序", None
+            return proc or "другие программы", None
     return None, None
 
 
@@ -5835,20 +6391,20 @@ for c in containers:
         holder, owner = port_holder(p.get("proto", "tcp"), p.get("host_ip", ""), port)
         if not holder:
             continue
-        # 占用端口的正是将被替换的同名容器：恢复时它会先停止，不算冲突。
+        # Порт занимает одноимённый контейнер, который будет заменён：При восстановлении сначала остановит，не считается конфликтом。
         if owner and owner in plan_names:
             continue
         busy = {(pr, po) for pr, _, po, _ in listeners} | set(docker_ports.keys()) | requested
         suggest = next((str(x) for x in range(int(port) + 1, min(int(port) + 200, 65536))
                         if (p.get("proto", "tcp"), str(x)) not in busy), "")
         add("ask", "port",
-            "端口 %s 已被%s占用，%s需要使用它" % (port, cjk_spaced(holder),
-                ("Compose 项目 %s 的容器 %s " % (c["project"], c["name"])) if c.get("project") else ("容器 %s " % c["name"])),
+            "порт %s занят %sзанятость，%sнужно использовать его" % (port, cjk_spaced(holder),
+                ("Compose проект %s контейнер %s " % (c["project"], c["name"])) if c.get("project") else ("контейнер %s " % c["name"])),
             container=c["name"], project=c.get("project", ""), host_ip=p.get("host_ip", ""),
             host_port=str(p["host_port"]), current_port=port, container_port=str(p["container_port"]),
             proto=p.get("proto", "tcp"), holder=holder, suggest=suggest)
 if tool is None and any(c.get("ports") for c in containers):
-    add("info", "port_unchecked", "新服务器没有 ss 命令，无法提前检查端口是否被占用")
+    add("info", "port_unchecked", "на новом сервере нет ss команда，Заранее нельзя проверить занятость порта")
 
 need = max(base_need, bundle + docker_need)
 json.dump({"issues": issues, "summary": {"containers": len(containers), "need_bytes": need}},
@@ -5856,7 +6412,7 @@ json.dump({"issues": issues, "summary": {"containers": len(containers), "need_by
 PREFLIGHT_PY
 }
 
-# ---------- 恢复决定文件 ----------
+# ---------- файл решений восстановления ----------
 
 preflight_decide() {
   local file="$1" filter="$2"
@@ -5866,18 +6422,18 @@ preflight_decide() {
   jq "$@" "$filter" "$file" >"$tmp" && mv "$tmp" "$file"
 }
 
-# 读取一个选项编号；回车选默认值。非交互时直接使用默认值。
+# Прочитать номер варианта；Enter — значение по умолчанию。В неинтерактивном режиме — значения по умолчанию。
 preflight_choose() {
   local max="$1" default="$2" answer
   while :; do
-    printf '请选择 [%s]：' "$default" >&2
+    printf 'выберите [%s]：' "$default" >&2
     read -r answer </dev/tty || answer=""
     answer="${answer:-$default}"
     if [[ "$answer" =~ ^[0-9]+$ ]] && ((answer >= 1 && answer <= max)); then
       printf '%s\n' "$answer"
       return 0
     fi
-    printf '请输入 1 到 %s 之间的数字。\n' "$max" >&2
+    printf 'введите 1  до  %s число между。\n' "$max" >&2
   done
 }
 
@@ -5885,8 +6441,8 @@ preflight_option() {
   printf '  %s) %s\n' "$1" "$2" >&2
 }
 
-# 处理一个“需要用户选择”的问题。返回 0 表示已处理（或选择了重新检查），
-# 返回 1 表示用户选择取消。auto=1 时自动采用推荐做法，无法自动处理时返回 1。
+# обработать один“требуется выбор пользователя”проблема。вернуться 0 означает обработано（Или выбрана повторная проверка），
+# вернуться 1 Означает отмену пользователем。auto=1 Автоматически применяется рекомендуемый подход，При невозможности автообработки — вернуть 1。
 preflight_resolve() {
   local issue="$1" decisions="$2" index="$3" total="$4" auto="$5"
   local kind title choice container project port new_port network volume
@@ -5898,7 +6454,7 @@ preflight_resolve() {
   volume="$(jq -r '.volume // ""' <<<"$issue")"
 
   if [[ "$auto" != "1" ]]; then
-    printf '\n问题 %s/%s：' "$index" "$total" >&2
+    printf '\nпроблема %s/%s：' "$index" "$total" >&2
   fi
   case "$kind" in
     port)
@@ -5906,20 +6462,20 @@ preflight_resolve() {
       new_port="$(jq -r '.suggest // ""' <<<"$issue")"
       if [[ -n "$project" ]]; then
         if [[ "$auto" == "1" ]]; then
-          log_line "无法自动处理：${title}"
+          log_line "нельзя обработать автоматически：${title}"
           return 1
         fi
-        printf '%s\n' "$(screen_color '1;33' "⚠️  端口被占用，Compose 项目 ${project} 无法启动")" >&2
+        printf '%s\n' "$(screen_color '1;33' "⚠️  порт занят，Compose проект ${project} не удалось запустить")" >&2
         printf '  %s\n' "$title" >&2
-        printf '  请自行停止占用端口的程序，或修改 %s 的 compose 文件中的端口后再继续。\n' "$project" >&2
-        preflight_option 1 "我已处理好，重新检查（推荐）"
-        preflight_option 2 "暂时跳过 ${project} 项目，继续迁移其他容器"
-        preflight_option 3 "取消恢复"
+        printf '  Остановите программу, занимающую порт, самостоятельно，или изменить %s   compose После портов в файле — продолжить。\n' "$project" >&2
+        preflight_option 1 "я уже обработал，проверить снова（рекомендуется）"
+        preflight_option 2 "временно пропустить ${project} проект，Продолжить миграцию других контейнеров"
+        preflight_option 3 "отменить восстановление"
         choice="$(preflight_choose 3 1)"
         case "$choice" in
           2) preflight_decide "$decisions" '.skip_projects = ((.skip_projects // []) + [$p] | unique) |
                .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: $r}])' \
-            --arg p "$project" --arg r "端口 ${port} 被占用" ;;
+            --arg p "$project" --arg r "порт ${port} занят" ;;
           3) return 1 ;;
         esac
         return 0
@@ -5930,22 +6486,22 @@ preflight_resolve() {
       else
         printf '%s\n' "$title" >&2
         if [[ -n "$new_port" ]]; then
-          preflight_option 1 "改用空闲端口 ${new_port}（推荐）"
+          preflight_option 1 "использовать свободный порт ${new_port}（рекомендуется）"
         else
-          preflight_option 1 "改用其他端口（附近没有找到空闲端口，需要手动输入）"
+          preflight_option 1 "использовать другой порт（Рядом не найден свободный порт，требуется ввод вручную）"
         fi
-        preflight_option 2 "输入其他端口"
-        preflight_option 3 "我先停掉占用端口的程序，然后重新检查"
-        preflight_option 4 "不对外开放这个端口"
-        preflight_option 5 "取消恢复"
+        preflight_option 2 "введите другой порт"
+        preflight_option 3 "Сначала остановлю программу, занимающую порт，затем проверьте снова"
+        preflight_option 4 "Этот порт не открывать наружу"
+        preflight_option 5 "отменить восстановление"
         choice="$(preflight_choose 5 1)"
       fi
       if [[ "$choice" == 1 && -z "$new_port" ]] || [[ "$choice" == 2 ]]; then
         while :; do
-          printf '新端口：' >&2
+          printf 'новый порт：' >&2
           read -r new_port </dev/tty || new_port=""
           [[ "$new_port" =~ ^[0-9]+$ ]] && ((new_port >= 1 && new_port <= 65535)) && break
-          printf '请输入 1 到 65535 之间的端口号。\n' >&2
+          printf 'введите 1  до  65535 номер порта между。\n' >&2
         done
         choice=1
       fi
@@ -5968,22 +6524,22 @@ preflight_resolve() {
         choice=1
       else
         printf '%s\n' "$title" >&2
-        preflight_option 1 "替换它（推荐，迁移失败时会自动还原）"
+        preflight_option 1 "заменить его（рекомендуется，При сбое миграции выполнится автоматический откат）"
         if [[ "$kind" == existing_project ]]; then
-          preflight_option 2 "保留已有的，跳过这个项目"
+          preflight_option 2 "оставить существующее，пропустить этот проект"
         else
-          preflight_option 2 "保留已有的，跳过这个容器"
+          preflight_option 2 "оставить существующее，пропустить этот контейнер"
         fi
-        preflight_option 3 "取消恢复"
+        preflight_option 3 "отменить восстановление"
         choice="$(preflight_choose 3 1)"
       fi
       case "$kind:$choice" in
         existing_container:1) preflight_decide "$decisions" '.replace_containers = ((.replace_containers // []) + [$c] | unique)' --arg c "$container" ;;
         existing_container:2) preflight_decide "$decisions" '.skip_containers = ((.skip_containers // []) + [$c] | unique) |
-          .skipped_reasons = ((.skipped_reasons // []) + [{container: $c, reason: "保留新服务器上已有的容器"}])' --arg c "$container" ;;
+          .skipped_reasons = ((.skipped_reasons // []) + [{container: $c, reason: "Сохранить существующие контейнеры на новом сервере"}])' --arg c "$container" ;;
         existing_project:1) preflight_decide "$decisions" '.replace_projects = ((.replace_projects // []) + [$p] | unique)' --arg p "$project" ;;
         existing_project:2) preflight_decide "$decisions" '.skip_projects = ((.skip_projects // []) + [$p] | unique) |
-          .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: "保留新服务器上已有的项目"}])' --arg p "$project" ;;
+          .skipped_reasons = ((.skipped_reasons // []) + [{project: $p, reason: "Сохранить существующие проекты на новом сервере"}])' --arg p "$project" ;;
         *:3) return 1 ;;
       esac
       ;;
@@ -5993,11 +6549,11 @@ preflight_resolve() {
       else
         printf '%s\n' "$title" >&2
         case "$kind" in
-          ip_conflict) preflight_option 1 "改为由 Docker 自动分配 IP（推荐）" ;;
-          subnet_conflict) preflight_option 1 "让 Docker 自动选择一个不冲突的网段，网络里的容器改为自动分配 IP（推荐）" ;;
-          network_mismatch) preflight_option 1 "继续使用新服务器上已有的这个网络，容器改为自动分配 IP（推荐）" ;;
+          ip_conflict) preflight_option 1 "изменить на Docker автоназначение IP（рекомендуется）" ;;
+          subnet_conflict) preflight_option 1 "  Docker Автовыбор подсети без конфликта，Контейнеры в сети — auto-assign IP（рекомендуется）" ;;
+          network_mismatch) preflight_option 1 "Продолжить использовать уже существующую сеть на новом сервере，Контейнеру назначить автоматически IP（рекомендуется）" ;;
         esac
-        preflight_option 2 "取消恢复"
+        preflight_option 2 "отменить восстановление"
         choice="$(preflight_choose 2 1)"
       fi
       [[ "$choice" == 1 ]] || return 1
@@ -6011,8 +6567,8 @@ preflight_resolve() {
     volume_mismatch)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "取消恢复，我先处理这个数据卷（推荐）"
-      preflight_option 2 "保留已有的数据卷，不写入迁移过来的数据"
+      preflight_option 1 "отменить восстановление，Сначала обработаю этот volume（рекомендуется）"
+      preflight_option 2 "Сохранить существующие volume，Не записывать перенесённые данные"
       choice="$(preflight_choose 2 1)"
       [[ "$choice" == 2 ]] || return 1
       preflight_decide "$decisions" '.keep_volumes = ((.keep_volumes // []) + [$v] | unique)' --arg v "$volume"
@@ -6020,14 +6576,14 @@ preflight_resolve() {
     disk_base)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "我先清理磁盘，然后重新检查（推荐）"
-      preflight_option 2 "换一个目录存放下载文件"
-      preflight_option 3 "取消恢复"
+      preflight_option 1 "сначала освобожу диск，затем проверьте снова（рекомендуется）"
+      preflight_option 2 "Выберите другой каталог для загрузки"
+      preflight_option 3 "отменить восстановление"
       choice="$(preflight_choose 3 1)"
       case "$choice" in
         2)
           local dir
-          printf '目录（例如 /data/restore）：' >&2
+          printf 'каталог（например /data/restore）：' >&2
           read -r dir </dev/tty || dir=""
           [[ "$dir" == /* ]] && preflight_decide "$decisions" '.restore_base = $d' --arg d "$dir"
           ;;
@@ -6037,8 +6593,8 @@ preflight_resolve() {
     disk_docker | disk_bind | *)
       [[ "$auto" != "1" ]] || return 1
       printf '%s\n' "$title" >&2
-      preflight_option 1 "我先清理磁盘，然后重新检查（推荐）"
-      preflight_option 2 "取消恢复"
+      preflight_option 1 "сначала освобожу диск，затем проверьте снова（рекомендуется）"
+      preflight_option 2 "отменить восстановление"
       choice="$(preflight_choose 2 1)"
       [[ "$choice" == 1 ]] || return 1
       ;;
@@ -6046,9 +6602,9 @@ preflight_resolve() {
   return 0
 }
 
-# 运行预检，交互地处理问题，直到没有需要处理的问题。
-# 返回 0 可以继续；返回 1 不能继续（失败原因已记录）。
-# PREFLIGHT_NEED_BYTES、PREFLIGHT_CONTAINERS 会被设置，供阶段结果显示。
+# выполнить предварительную проверку，интерактивная обработка проблем，Пока не останется проблем для обработки。
+# вернуться 0 можно продолжить；вернуться 1 нельзя продолжить（причина сбоя записана）。
+# PREFLIGHT_NEED_BYTES、PREFLIGHT_CONTAINERS будет установлено，для отображения в итогах этапа。
 preflight_run() {
   local plan="$1" decisions="$2" base_dir="$3"
   local result asks stops i total row interactive=0 auto="${RESTORE_AUTO_RESOLVE:-0}" round=0
@@ -6061,12 +6617,12 @@ preflight_run() {
     round=$((round + 1))
     base_dir="$(jq -r --arg d "$base_dir" '.restore_base // $d' "$decisions")"
     if ! result="$(preflight_collect "$plan" "$decisions" "$base_dir" 2>>"${DM_LOG_FILE:-/dev/null}")"; then
-      log_line "预检脚本运行失败，跳过预检"
-      warn_user "预检没能完成，直接开始迁移（问题会在迁移过程中发现并自动回滚）"
+      log_line "Сбой запуска скрипта предпроверки，пропустить префлайт"
+      warn_user "префлайт не завершён，сразу начать миграцию（Проблемы обнаружатся в процессе миграции с автоматическим откатом）"
       return 0
     fi
-    log_line "预检结果（第 ${round} 轮）：${result}"
-    # 供调用方在阶段结果中显示。
+    log_line "результат префлайта（№ ${round} раунд / цикл）：${result}"
+    # Для отображения в результате этапа вызывающей стороне。
     export PREFLIGHT_NEED_BYTES PREFLIGHT_CONTAINERS
     PREFLIGHT_NEED_BYTES="$(jq -r '.summary.need_bytes // 0' <<<"$result")"
     PREFLIGHT_CONTAINERS="$(jq -r '.summary.containers // 0' <<<"$result")"
@@ -6079,10 +6635,10 @@ preflight_run() {
     stops="$(jq -c '[.issues[] | select(.level == "stop")]' <<<"$result")"
     if [[ "$(jq 'length' <<<"$stops")" -gt 0 ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;31' '发现无法继续的问题，尚未下载或修改任何内容：')" >&2
+      printf '%s\n' "$(screen_color '1;31' 'Обнаружена проблема, мешающая продолжению，ещё ничего не скачано и не изменено：')" >&2
       while IFS=$'\t' read -r row hint; do
         printf '  ✗ %s\n' "$row" >&2
-        [[ -z "$hint" ]] || printf '    建议：%s\n' "$hint" >&2
+        [[ -z "$hint" ]] || printf '    совет：%s\n' "$hint" >&2
       done < <(jq -r '.[] | [.title, .hint] | @tsv' <<<"$stops")
       fail_reason "$(jq -r '.[0].title' <<<"$stops")" "$(jq -r '.[0].hint' <<<"$stops")"
       return 1
@@ -6094,76 +6650,76 @@ preflight_run() {
 
     if ((interactive == 0)) && [[ "$auto" != "1" ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;33' "发现 ${total} 个需要处理的问题，尚未下载或修改任何内容：")" >&2
+      printf '%s\n' "$(screen_color '1;33' "обнаружено ${total} проблем, требующих решения，ещё ничего не скачано и не изменено：")" >&2
       while IFS=$'\t' read -r row hint; do
         printf '  ! %s\n' "$row" >&2
-        [[ -z "$hint" ]] || printf '    建议：%s\n' "$hint" >&2
+        [[ -z "$hint" ]] || printf '    совет：%s\n' "$hint" >&2
       done < <(jq -r '.[] | [.title, .hint] | @tsv' <<<"$asks")
-      printf '处理后重新运行即可；也可以设置 RESTORE_AUTO_RESOLVE=1，自动采用推荐的处理方式（例如自动换一个空闲端口）。\n' >&2
+      printf 'После обработки — просто запустите снова；можно также настроить RESTORE_AUTO_RESOLVE=1，Автоматически принять рекомендуемый вариант（Например автоматически свободный порт）。\n' >&2
       fail_reason "$(jq -r '.[0].title' <<<"$asks")" \
-        "处理后重新运行；或设置 RESTORE_AUTO_RESOLVE=1 自动采用推荐做法（如自动换端口）"
+        "после обработки запустить снова；или задайте RESTORE_AUTO_RESOLVE=1 Автоматически рекомендуемый подход（например автосмена порта）"
       return 1
     fi
 
     if ((interactive == 1)) && [[ "$auto" != "1" ]]; then
       stage_hold
-      printf '%s\n' "$(screen_color '1;33' "发现 ${total} 个需要处理的问题（尚未下载或修改任何内容）")" >&2
+      printf '%s\n' "$(screen_color '1;33' "обнаружено ${total} проблем, требующих решения（ещё ничего не скачано и не изменено）")" >&2
     fi
     for ((i = 0; i < total; i++)); do
       if ! preflight_resolve "$(jq -c ".[$i]" <<<"$asks")" "$decisions" "$((i + 1))" "$total" \
         "$([[ "$auto" == "1" ]] && echo 1 || echo 0)"; then
         fail_reason "$(jq -r ".[$i].title" <<<"$asks")" \
-          "$([[ "$auto" == "1" ]] && echo "这个问题无法自动处理，请手动处理后重新运行" || echo "处理后重新粘贴同一个链接即可继续")"
+          "$([[ "$auto" == "1" ]] && echo "Эту проблему нельзя обработать автоматически，Обработайте вручную и запустите снова" || echo "После обработки вставьте ту же ссылку снова, чтобы продолжить")"
         return 1
       fi
     done
-    # 自动处理只做一轮：再次检查仍有问题时交给用户。
+    # Автообработка только один проход：При повторной проверке с проблемами — передать пользователю。
     if [[ "$auto" == "1" ]] && ((round >= 2)); then
       auto=0
       ((interactive == 1)) || {
-        fail_reason "自动处理后仍有问题没有解决" "查看日志了解详情"
+        fail_reason "После автообработки проблемы остались нерешёнными" "Подробности — в логе"
         return 1
       }
     fi
-    printf '\n重新检查……\n' >&2
+    printf '\nпроверить снова……\n' >&2
   done
 }
 
-# 恢复结果中列出预检时做的调整，让用户知道哪些地方和旧服务器不同。
+# В результате восстановления перечислить правки префлайта，Показать пользователю, что отличается от старого сервера。
 print_decision_summary() {
   local decisions="${1:-}"
   [[ -n "$decisions" && -s "$decisions" ]] || return 0
   jq -r '
     ([.port_map[]? | if .new_port == "" then
-        "不再对外开放：\(.container) 的端口 \(.host_port)"
-      else "端口变更：\(.container) \(.host_port) → \(.new_port)" end]) +
-    ([.skipped_reasons[]? | if .project then "⚠️ 未迁移：Compose 项目 \(.project)（\(.reason)）"
-      else "⚠️ 未迁移：容器 \(.container)（\(.reason)）" end]) +
-    ([.auto_ip[]? | "自动分配 IP：\(.container) 在网络 \(.network) 中"]) +
-    ([.auto_subnet[]? | "自动选择网段：网络 \(.)"]) +
-    ([.reuse_network[]? | "沿用新服务器已有网络：\(.)"]) +
-    ([.keep_volumes[]? | "保留已有数据卷、未写入迁移数据：\(.)"]) | .[]' "$decisions" 2>/dev/null
+        "больше не доступен снаружи：\(.container)  порт  \(.host_port)"
+      else "смена порта：\(.container) \(.host_port) → \(.new_port)" end]) +
+    ([.skipped_reasons[]? | if .project then "⚠️ не перенесено：Compose проект \(.project)（\(.reason)）"
+      else "⚠️ не перенесено：контейнер \(.container)（\(.reason)）" end]) +
+    ([.auto_ip[]? | "автоназначение IP：\(.container) в сети \(.network) "]) +
+    ([.auto_subnet[]? | "автовыбор подсети：сеть \(.)"]) +
+    ([.reuse_network[]? | "Использовать существующую сеть на новом сервере：\(.)"]) +
+    ([.keep_volumes[]? | "сохранить существующие тома данных、данные миграции не записаны：\(.)"]) | .[]' "$decisions" 2>/dev/null
   if jq -e '(.skipped_reasons // []) | any(.project)' "$decisions" >/dev/null 2>&1; then
-    printf '   处理好之后，在新服务器重新粘贴同一个链接即可补上（旧服务器的传输服务需要仍在运行）。\n'
+    printf '   после обработки，На новом сервере вставьте ту же ссылку снова — докачаете（Служба передачи на старом сервере должна ещё работать）。\n'
   fi
 }
 
-# 恢复决定：迁移前预检中用户（或 RESTORE_AUTO_RESOLVE）做出的选择，由
-# DM_RESTORE_DECISIONS 指向的 JSON 文件传给恢复脚本与单容器恢复脚本。
-# 没有这个文件时所有查询都返回“没有特别决定”，恢复按原配置进行。
+# решения восстановления：В предпроверке перед миграцией пользователь（ или  RESTORE_AUTO_RESOLVE）сделанный выбор， 
+# DM_RESTORE_DECISIONS на который указывает JSON Файл передаётся скрипту восстановления и скрипту одного контейнера。
+# Без этого файла все запросы возвращают пустой результат“нет особого решения”，Восстановление по исходной конфигурации。
 
 decisions_present() {
   [[ -n "${DM_RESTORE_DECISIONS:-}" && -s "${DM_RESTORE_DECISIONS}" ]]
 }
 
-# decision_listed 列表名 值：值是否在决定文件的某个列表里（如 skip_projects）。
+# decision_listed имя списка значение：Значение в списке, определяющем файл（например skip_projects）。
 decision_listed() {
   decisions_present || return 1
   jq -e --arg k "$1" --arg v "$2" '(.[$k] // []) | index($v) != null' \
     "$DM_RESTORE_DECISIONS" >/dev/null 2>&1
 }
 
-# 容器在某个网络中是否改为自动分配 IP（单独选择、网段改为自动或沿用已有网络时都是）。
+# Менять ли auto-assign в сети контейнера IP（выбор по отдельности、При auto-подсети или использовании существующей сети — одинаково）。
 decision_auto_ip() {
   local container="$1" network="$2"
   decisions_present || return 1
@@ -6172,7 +6728,7 @@ decision_auto_ip() {
     decision_listed auto_subnet "$network" || decision_listed reuse_network "$network"
 }
 
-# 端口映射的新宿主机端口；输出为空表示不再对外开放；没有调整时返回 1。
+# Новый порт хоста в port mapping；Пустой вывод — больше не снаружи；при отсутствии изменений возвращает 1。
 decision_port() {
   local container="$1" host_ip="$2" host_port="$3" container_port="$4" proto="$5"
   decisions_present || return 1
@@ -6190,7 +6746,7 @@ decision_port() {
   }
 }
 
-# 细节写入日志（--verbose 时也显示）；回滚等需要用户看到的过程用 warn。
+# детали пишутся в журнал（--verbose также показывать при）；Откат и процессы, которые должен видеть пользователь warn。
 say() { detail "$*"; }
 warn() {
   log_line "$*"
@@ -6198,8 +6754,8 @@ warn() {
   printf '    %s\n' "$*" >&2
 }
 
-# 恢复脚本的阶段编号：由主脚本调用时接在下载、校验之后（共 8 步），
-# 在迁移包目录手动执行时从 1 开始（共 5 步）。
+# Номер этапа restore-скрипта：При вызове из главного скрипта — сразу после загрузки、после проверки（всего 8 шаг），
+# При ручном запуске в каталоге пакета миграции из 1 старт（всего 5 шаг）。
 restore_stage() {
   stage_begin "$((${DM_STAGE_OFFSET:-0} + $1))" "${DM_STAGE_TOTAL:-5}" "$2"
 }
@@ -6227,7 +6783,7 @@ TRANSACTION_ACTIVE=0
 RESTORE_LOCK_METHOD=""
 RESTORE_LOCK_FILE=""
 RESTORE_LOCK_DIR=""
-RESTORE_STAGE="初始化"
+RESTORE_STAGE="инициализация"
 RESTORE_STARTED_AT=$SECONDS
 RESTORE_COMMIT_STARTED=0
 RESTORE_ACTIVE_DATA_LOG=""
@@ -6255,52 +6811,52 @@ restore_print_final_result() {
   if [[ "$status" == "SUCCESS" ]]; then
     metrics="$(collect_restore_result_metrics "$BUNDLE_DIR")"
     IFS=$'\t' read -r total running paused stopped missing volumes binds <<<"$metrics"
-    container_line="容器：${total} 个（运行 ${running} / 暂停 ${paused} / 停止 ${stopped}"
-    ((missing == 0)) || container_line+=" / 缺失 ${missing}"
+    container_line="контейнер：${total}  （работа ${running} / пауза ${paused} / остановка ${stopped}"
+    ((missing == 0)) || container_line+=" / отсутствует ${missing}"
     container_line+="）"
-    data_line="数据：${volumes} 个 volume、${binds} 个 bind 目录"
+    data_line="данные：${volumes}   volume、${binds}   bind каталог"
   fi
 
-  printf '\n%s\n' '━━━━━━━━━━ Docker 迁移结果 ━━━━━━━━━━'
+  printf '\n%s\n' '━━━━━━━━━━ Docker результат миграции ━━━━━━━━━━'
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 恢复成功\n%s\n%s\n' "$container_line" "$data_line"
-      printf '验证：完整性校验、服务启动与健康检查均已通过\n'
-      printf '清理：迁移包目录保持不变（手动恢复模式）\n'
+      printf 'результат：✅ восстановление успешно\n%s\n%s\n' "$container_line" "$data_line"
+      printf 'проверка：проверка целостности、Запуск служб и healthcheck пройдены\n'
+      printf 'очистка：Каталог пакета миграции без изменений（режим ручного восстановления）\n'
       print_stage_timings
       print_warning_summary
       ;;
     FAILED_ROLLED_BACK)
-      printf '结果：❌ 恢复失败，已安全回滚\n失败阶段：%s\n' "$RESTORE_STAGE"
-      printf '新服务器：原来的服务和数据已还原\n诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'результат：❌ восстановление не удалось，выполнен безопасный откат\nэтап ошибки：%s\n' "$RESTORE_STAGE"
+      printf 'новый сервер：Исходные службы и данные восстановлены\nкаталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     INTERRUPTED_ROLLED_BACK)
-      printf '结果：⚠️ 恢复已中断，已安全回滚\n中断阶段：%s\n' "$RESTORE_STAGE"
-      printf '新服务器：原来的服务和数据已还原\n诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'результат：⚠️ восстановление прервано，выполнен безопасный откат\nэтап прерывания：%s\n' "$RESTORE_STAGE"
+      printf 'новый сервер：Исходные службы и данные восстановлены\nкаталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     FAILED_ROLLBACK_INCOMPLETE | INTERRUPTED_ROLLBACK_INCOMPLETE)
       if [[ "$status" == INTERRUPTED_* ]]; then
-        printf '结果：⚠️ 恢复已中断，自动回滚未完全成功\n中断阶段：%s\n' "$RESTORE_STAGE"
+        printf 'результат：⚠️ восстановление прервано，автооткат завершился не полностью\nэтап прерывания：%s\n' "$RESTORE_STAGE"
       else
-        printf '结果：⚠️ 恢复失败，自动回滚未完全成功\n失败阶段：%s\n' "$RESTORE_STAGE"
+        printf 'результат：⚠️ восстановление не удалось，автооткат завершился не полностью\nэтап ошибки：%s\n' "$RESTORE_STAGE"
       fi
-      printf '重要：请勿直接启动相关容器，请根据保留的回滚资料人工处理\n'
-      [[ -z "$rollback_dir" ]] || printf '回滚资料：%s\n' "$rollback_dir"
-      printf '诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'важно：Не запускайте связанные контейнеры напрямую，Разберите вручную по сохранённым материалам отката\n'
+      [[ -z "$rollback_dir" ]] || printf 'материалы отката：%s\n' "$rollback_dir"
+      printf 'каталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     FAILED_POST_COMMIT)
-      printf '结果：⚠️ 服务与数据已恢复，但提交后的清理未完成\n'
-      printf '失败阶段：%s\n' "$RESTORE_STAGE"
-      [[ -z "$rollback_dir" ]] || printf '待清理资料：%s\n' "$rollback_dir"
+      printf 'результат：⚠️ Сервисы и данные восстановлены，Но очистка после commit не завершена\n'
+      printf 'этап ошибки：%s\n' "$RESTORE_STAGE"
+      [[ -z "$rollback_dir" ]] || printf 'осталось очистить：%s\n' "$rollback_dir"
       ;;
     INTERRUPTED)
-      printf '结果：⚠️ 恢复已中断\n中断阶段：%s\n诊断目录：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
+      printf 'результат：⚠️ восстановление прервано\nэтап прерывания：%s\nкаталог диагностики：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
       ;;
     *)
-      printf '结果：❌ 恢复失败\n失败阶段：%s\n诊断目录：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
+      printf 'результат：❌ восстановление не удалось\nэтап ошибки：%s\nкаталог диагностики：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
       ;;
   esac
-  printf '耗时：%s\n' "$elapsed"
+  printf 'длительность：%s\n' "$elapsed"
   print_decision_summary "${DM_RESTORE_DECISIONS:-}"
   if [[ "$status" != "SUCCESS" ]]; then
     print_warning_summary
@@ -6347,17 +6903,17 @@ restore_has_failures() {
   ${#FAILED_CONTAINERS[@]} > 0))
 }
 
-# 失败项写入日志；没有更具体的原因时，用失败项本身作为失败原因。
+# неудачные пункты пишутся в журнал；Если нет более конкретной причины，Сам провалившийся элемент как причина сбоя。
 print_failure_summary() {
   local items=""
   restore_has_failures || return 0
-  ((${#FAILED_VOLUMES[@]} == 0)) || items+="数据卷 ${FAILED_VOLUMES[*]}；"
-  ((${#FAILED_BINDS[@]} == 0)) || items+="挂载目录 ${FAILED_BINDS[*]}；"
-  ((${#FAILED_NETWORKS[@]} == 0)) || items+="网络 ${FAILED_NETWORKS[*]}；"
-  ((${#FAILED_PROJECTS[@]} == 0)) || items+="Compose 项目 ${FAILED_PROJECTS[*]}；"
-  ((${#FAILED_CONTAINERS[@]} == 0)) || items+="容器 ${FAILED_CONTAINERS[*]}；"
-  log_line "恢复失败的项目：${items%；}"
-  fail_reason "恢复失败：${items%；}" "查看下方日志中的最后几行了解详情"
+  ((${#FAILED_VOLUMES[@]} == 0)) || items+="том данных ${FAILED_VOLUMES[*]}；"
+  ((${#FAILED_BINDS[@]} == 0)) || items+="bind-каталог ${FAILED_BINDS[*]}；"
+  ((${#FAILED_NETWORKS[@]} == 0)) || items+="сеть ${FAILED_NETWORKS[*]}；"
+  ((${#FAILED_PROJECTS[@]} == 0)) || items+="Compose проект ${FAILED_PROJECTS[*]}；"
+  ((${#FAILED_CONTAINERS[@]} == 0)) || items+="контейнер ${FAILED_CONTAINERS[*]}；"
+  log_line "восстановить неудавшиеся проекты：${items%；}"
+  fail_reason "восстановление не удалось：${items%；}" "Подробности — в последних строках лога ниже"
 }
 compose_run() {
   if [[ "${COMPOSE_IMPL:-}" == "plugin" ]]; then
@@ -6395,7 +6951,7 @@ compose_capture_rollback_metadata() {
       [[ -n "$file" ]] || continue
       [[ "$file" == /* ]] || file="${old_wdir}/${file}"
       [[ -f "$file" ]] || {
-        warn " · 新服务器上已有项目的 Compose 文件找不到（${file}），无法先备份它，已停止"
+        warn " · На новом сервере уже есть проект Compose файл не найден（${file}），нельзя сначала сделать его резервную копию，остановлен"
         return 1
       }
       config_args+=(-f "$file")
@@ -6405,12 +6961,12 @@ compose_capture_rollback_metadata() {
   if [[ -n "$old_wdir" ]]; then
     if ! (cd "$old_wdir" && compose_run -p "$project" "${config_args[@]}" config) \
       >"${rollback_dir}/config.yml" 2>/dev/null; then
-      warn " · 新服务器上已有的 Compose 项目 ${project} 配置无法读取，为避免损坏它，已停止"
+      warn " · Уже есть на новом сервере Compose проект ${project} конфигурацию нельзя прочитать，чтобы не повредить его，остановлен"
       return 1
     fi
   elif ! compose_run -p "$project" "${config_args[@]}" config \
     >"${rollback_dir}/config.yml" 2>/dev/null; then
-    warn " · 新服务器上已有的 Compose 项目 ${project} 找不到所在目录，无法先备份它，已停止"
+    warn " · Уже есть на новом сервере Compose проект ${project} каталог не найден，нельзя сначала сделать его резервную копию，остановлен"
     return 1
   fi
 
@@ -6420,13 +6976,13 @@ compose_capture_rollback_metadata() {
   for id in "${ids[@]}"; do
     service="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' "$id" 2>/dev/null || true)"
     [[ -n "$service" ]] || {
-      warn " · 新服务器上的容器 ${id} 缺少 Compose 服务名，无法备份"
+      warn " · Контейнеры на новом сервере ${id} отсутствует Compose имя сервиса，невозможно создать резервную копию"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     }
     if awk -F '\t' -v service="$service" '$1 == service { found=1 } END { exit found ? 0 : 1 }' \
       "${rollback_dir}/states.tsv"; then
-      warn " · Compose 服务存在多个副本，当前无法保证逐容器回滚：$service"
+      warn " · Compose у службы несколько реплик，Сейчас нельзя гарантировать откат по каждому контейнеру：$service"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
@@ -6443,14 +6999,14 @@ compose_capture_rollback_images() {
   while IFS=$'\t' read -r service state id; do
     [[ -n "$service" && -n "$id" ]] || continue
     if ! docker container inspect "$id" >/dev/null 2>&1; then
-      warn " · 备份过程中，新服务器上的 Compose 服务 ${service} 的容器不见了"
+      warn " · во время резервного копирования，на новом сервере Compose служба ${service} контейнер пропал"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
     image="docker-migrate-rollback:${id:0:12}-$$"
-    if ! run_with_activity "创建 Compose 回滚镜像：$service" \
+    if ! run_with_activity "создать Compose откат образа：$service" \
       dm_quiet docker commit "$id" "$image"; then
-      warn " · Compose 服务 ${service} 的容器没能备份"
+      warn " · Compose служба ${service} контейнер не удалось сохранить в резервной копии"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
@@ -6469,7 +7025,7 @@ compose_restore_existing_states() {
   while IFS=$'\t' read -r service state id; do
     [[ -n "$id" ]] || continue
     if ! docker container inspect "$id" >/dev/null 2>&1; then
-      warn " · 目标端旧 Compose 容器已不存在：$service ($id)"
+      warn " · на целевой стороне старый Compose контейнер уже не существует：$service ($id)"
       rc=1
       continue
     fi
@@ -6566,7 +7122,7 @@ compose_wait_services() {
         [[ -n "$id" ]] || {
           all_ready=0
           pending=$((pending + 1))
-          [[ -n "$first_pending" ]] || first_pending="$service（尚未创建）"
+          [[ -n "$first_pending" ]] || first_pending="$service（ещё не создано）"
           continue
         }
         service_found=1
@@ -6574,30 +7130,30 @@ compose_wait_services() {
         case "$status" in
           healthy | running) ;;
           unhealthy | exited | dead)
-            fail_reason "Compose 服务 ${service} 健康检查没有通过（当前 ${status}）" "执行 docker logs <容器名> 查看服务日志"
+            fail_reason "Compose служба ${service} healthcheck не прошёл（текущий ${status}）" "выполнение docker logs <имя контейнера> смотрите журнал службы"
             return 1
             ;;
           *)
             all_ready=0
             pending=$((pending + 1))
-            [[ -n "$first_pending" ]] || first_pending="$service（${status:-未知}）"
+            [[ -n "$first_pending" ]] || first_pending="$service（${status:-неизвестно}）"
             ;;
         esac
       done < <(compose_run "${compose_args[@]}" ps -q "$service" 2>>"${DM_LOG_FILE:-/dev/null}")
       if ((service_found == 0)); then
         all_ready=0
         pending=$((pending + 1))
-        [[ -n "$first_pending" ]] || first_pending="$service（未找到容器）"
+        [[ -n "$first_pending" ]] || first_pending="$service（контейнер не найден）"
       fi
     done
     if ((all_ready == 0)); then
       elapsed=$((SECONDS - started))
       if ((elapsed >= next_report)); then
-        log_line "[进度] Compose 服务健康检查：${services[*]} · 待就绪 ${pending} 个 · ${first_pending:-未知} · ${elapsed}/${timeout}秒"
+        log_line "[прогресс] Compose healthcheck службы：${services[*]} · ожидание готовности ${pending}   · ${first_pending:-неизвестно} · ${elapsed}/${timeout}с"
         next_report=$((elapsed + 5))
       fi
     else
-      log_line "[完成] Compose 服务健康检查：${services[*]} · $((SECONDS - started))秒"
+      log_line "[готово] Compose healthcheck службы：${services[*]} · $((SECONDS - started))с"
       return 0
     fi
     sleep 1
@@ -6623,13 +7179,13 @@ compose_wait_project_health() {
       case "$health" in
         healthy | none) ;;
         unhealthy)
-          fail_reason "Compose 项目 ${project} 的容器 ${id} 健康检查没有通过" "执行 docker logs ${id} 查看服务日志"
+          fail_reason "Compose проект ${project} контейнер ${id} healthcheck не прошёл" "выполнение docker logs ${id} смотрите журнал службы"
           return 1
           ;;
         *)
           all_ready=0
           pending=$((pending + 1))
-          [[ -n "$first_pending" ]] || first_pending="容器 $id（${health:-未知}）"
+          [[ -n "$first_pending" ]] || first_pending="контейнер $id（${health:-неизвестно}）"
           ;;
       esac
     done < <(docker ps -a \
@@ -6637,16 +7193,16 @@ compose_wait_project_health() {
     if ((found == 0)); then
       all_ready=0
       pending=1
-      first_pending="尚未找到项目容器"
+      first_pending="Контейнеры проекта ещё не найдены"
     fi
     if ((all_ready == 0)); then
       elapsed=$((SECONDS - started))
       if ((elapsed >= next_report)); then
-        log_line "[进度] Compose 项目健康检查：$project · 待就绪 ${pending} 个 · ${first_pending:-未知} · ${elapsed}/${timeout}秒"
+        log_line "[прогресс] Compose healthcheck проекта：$project · ожидание готовности ${pending}   · ${first_pending:-неизвестно} · ${elapsed}/${timeout}с"
         next_report=$((elapsed + 5))
       fi
     else
-      log_line "[完成] Compose 项目健康检查：$project · $((SECONDS - started))秒"
+      log_line "[готово] Compose healthcheck проекта：$project · $((SECONDS - started))с"
       return 0
     fi
     sleep 1
@@ -6654,9 +7210,9 @@ compose_wait_project_health() {
   return 1
 }
 
-# 匿名卷（没写名字、只有一串随机编号的卷）在新服务器上按原编号恢复了数据，但
-# Compose 不认识它，会给新容器另建一个空的匿名卷。把数据搬进新卷，再删掉按原
-# 编号恢复的卷；否则这些数据（例如镜像声明的数据库目录）在新服务器上就丢了。
+# анонимный том（имя не указано、Только volume со случайным номером）На новом сервере данные восстановлены с прежней нумерацией， но 
+# Compose не распознаётся，Для нового контейнера создаст пустой anonymous volume。перенести данные в новый том，затем удалить исходный
+# том, восстановленный по номеру；иначе эти данные（Например каталог БД, объявленный в образе）Уже потеряно на новом сервере。
 compose_transplant_anonymous_volumes() {
   local project="$1" meta cname src dest dst
   for meta in "${BUNDLE_DIR}"/meta/*.inspect.json; do
@@ -6669,7 +7225,7 @@ compose_transplant_anonymous_volumes() {
       dst="$(docker inspect "$cname" 2>/dev/null | jq -r --arg d "$dest" \
         '.[0].Mounts[]? | select(.Type == "volume" and .Destination == $d) | .Name' | head -n1)"
       [[ -n "$dst" && "$dst" != "$src" ]] || continue
-      log_line "匿名卷：${cname} 的 ${dest} 沿用迁移过来的数据"
+      log_line "анонимный том：${cname}   ${dest} Использовать перенесённые данные"
       dm_quiet docker run --rm --network none -v "${src}:/from:ro" -v "${dst}:/to" alpine:3.20 \
         sh -eu -c 'find /to -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a /from/. /to/' || return 1
       dm_quiet docker volume rm "$src" || true
@@ -6677,8 +7233,8 @@ compose_transplant_anonymous_volumes() {
   done
 }
 archive_members_safe() {
-  # 只解析元数据，不访问软链接目标。完整建表后检查，避免归档通过成员顺序
-  # 或路径重名，让解压程序沿链接写出目标树。gzip 只解压扫描一次。
+  # разбирать только метаданные，Не обращаться к цели символьной ссылки。проверка после полного построения таблицы，Избежать зависимости архива от порядка элементов
+  # или совпадение путей，Распаковщик пишет дерево целей по symlink。gzip распаковать и просканировать один раз。
   python3 - "$1" "${2:-}" <<'ARCHIVE_PY'
 import gzip
 import sys
@@ -6689,7 +7245,7 @@ import zlib
 def archive_path(raw):
     parts = raw.split("/")
     if raw.startswith("/") or ".." in parts or "\0" in raw:
-        raise ValueError("拒绝归档中的绝对或越界成员路径：" + repr(raw))
+        raise ValueError("Отклонять абсолютные или выходящие за границы пути членов архива：" + repr(raw))
     return "/".join(part for part in parts if part not in ("", "."))
 
 
@@ -6700,7 +7256,7 @@ try:
     def scoped_path(raw):
         name = archive_path(raw)
         if prefix and name != prefix and not name.startswith(prefix + "/"):
-            raise ValueError("归档成员超出绑定路径：" + repr(raw))
+            raise ValueError("Элемент архива выходит за пределы bind-пути：" + repr(raw))
         return name
 
     with gzip.open(sys.argv[1], "rb") as compressed:
@@ -6708,13 +7264,13 @@ try:
             for member in archive:
                 name = scoped_path(member.name)
                 if member.size < 0:
-                    raise ValueError("归档成员长度不能为负数：" + repr(name))
+                    raise ValueError("Длина элемента архива не может быть отрицательной：" + repr(name))
                 if member.isdir():
                     kind, target = "dir", ""
                 elif member.issym():
-                    # 绝对、外部、悬空乃至循环软链接均可原样保存；不解引用。
+                    # абсолютный、внешний、Висячие и даже циклические symlink сохранять как есть；без разыменования ссылки。
                     if not member.linkname or "\0" in member.linkname:
-                        raise ValueError("软链接目标为空或包含空字节：" + repr(name))
+                        raise ValueError("Цель symlink пуста или содержит нулевой байт：" + repr(name))
                     kind, target = "symlink", member.linkname
                 elif member.islnk():
                     kind, target = "hardlink", scoped_path(member.linkname)
@@ -6723,33 +7279,33 @@ try:
                 elif member.isfifo():
                     kind, target = "fifo", ""
                 else:
-                    raise ValueError("不支持的归档成员类型（设备或稀疏格式）：" + repr(name))
+                    raise ValueError("Неподдерживаемый тип элемента архива（устройство или разрежённый формат）：" + repr(name))
                 if not name and kind != "dir":
-                    raise ValueError("归档根必须是目录")
+                    raise ValueError("Корень архива должен быть каталогом")
                 if name in members and not (kind == members[name][0] == "dir"):
-                    raise ValueError("拒绝重复或改变类型的归档成员：" + repr(name))
+                    raise ValueError("Отклонять дубликаты или членов архива с другим типом：" + repr(name))
                 members[name] = (kind, target)
-                # 仅保留安全检查所需的信息，不重复缓存完整 TarInfo 对象。
+                # Оставить только данные, нужные для проверки безопасности，не кэшировать полностью повторно TarInfo объект。
                 archive.members.clear()
-            # tar 遇到结束块即停止，但 gzip 校验码在流末尾；必须读完尾部。
-            # 同时拒绝结束块后藏有另一个归档或非零记录，消除解析器歧义。
+            # tar Остановиться на конечном блоке， но  gzip контрольная сумма в конце потока；обязательно дочитать конец。
+            # Одновременно отклонять случай, когда после конца блока скрыт ещё один tar или ненулевая запись，устранить неоднозначность парсера。
             compressed.seek(archive.offset)
             while True:
                 padding = compressed.read(1024 * 1024)
                 if not padding:
                     break
                 if padding.strip(b"\0"):
-                    raise ValueError("归档结束标记后存在额外数据")
+                    raise ValueError("После маркера конца архива есть лишние данные")
 
     for name in members:
         parent = name.rpartition("/")[0]
         while parent:
             if parent in members and members[parent][0] != "dir":
-                raise ValueError("拒绝通过链接或非目录写入：%r（父路径：%r）" % (name, parent))
+                raise ValueError("Отклонять запись через symlink или не-каталог：%r（родительский путь：%r）" % (name, parent))
             parent = parent.rpartition("/")[0]
 
-    # 硬链接会访问目标 inode，与只保存目标字符串的软链接不同。
-    # 允许内部硬链接链，但最终必须指向同一归档内的普通文件。
+    # Жёсткая ссылка обращается к цели inode，В отличие от symlink, хранящего только целевую строку。
+    # Разрешить внутренние цепочки жёстких ссылок，Но в итоге должен указывать на обычный файл внутри того же архива。
     resolved = {name for name, (kind, _) in members.items() if kind == "file"}
     for name, (kind, _) in members.items():
         if kind != "hardlink":
@@ -6757,26 +7313,26 @@ try:
         current, chain = name, set()
         while current not in resolved:
             if current in chain:
-                raise ValueError("拒绝循环硬链接：" + repr(name))
+                raise ValueError("отклонить циклические жёсткие ссылки：" + repr(name))
             chain.add(current)
             node = members.get(current)
             if node is None or node[0] != "hardlink":
-                raise ValueError("硬链接必须指向归档内的普通文件：%r -> %r" % (name, current))
+                raise ValueError("Hard link должен указывать на обычный файл внутри архива：%r -> %r" % (name, current))
             current = node[1]
         resolved.update(chain)
 
     if prefix and (prefix not in members or members[prefix][0] not in ("dir", "file")):
-        raise ValueError("绑定路径根必须是普通文件或目录：" + repr(prefix))
+        raise ValueError("Корень bind-пути должен быть обычным файлом или каталогом：" + repr(prefix))
 except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error) as error:
-    print("归档预检失败：%s：%s" % (sys.argv[1], error), file=sys.stderr)
+    print("префлайт архива не пройден：%s：%s" % (sys.argv[1], error), file=sys.stderr)
     sys.exit(1)
 ARCHIVE_PY
 }
 
 archive_normalized_stream() {
-  # 只用于已完成结构预检的归档。Python 与 BusyBox 对 PAX/GNU 扩展头的
-  # 优先级、size 等字段存在差异；不把原始头交给第二个解析器。用同一个
-  # tarfile 解析器生成明确的 GNU tar 流，再交给隔离容器保存权限和属主。
+  # Только для архива с завершённым структурным префлайтом。Python  и  BusyBox   PAX/GNU заголовка расширения
+  # приоритет、size поля различаются；Не отдавать исходный заголовок второму парсеру。использовать один и тот же
+  # tarfile Парсер формирует однозначный GNU tar поток，Затем изолированный контейнер сохранит права и владельца。
   python3 - "$1" <<'STREAM_PY'
 import copy
 import posixpath
@@ -6794,7 +7350,7 @@ try:
                 if member.islnk():
                     member.linkname = posixpath.normpath(member.linkname)
                 elif not member.issym():
-                    # BusyBox 会把带 linkname 的零字节普通文件误当硬链接。
+                    # BusyBox будет включать linkname Нулевой обычный файл ошибочно принят за hard link。
                     member.linkname = ""
                 if member.isreg():
                     member.type = tarfile.REGTYPE
@@ -6805,15 +7361,15 @@ try:
                     output.addfile(member)
                 source.members.clear()
 except (OSError, EOFError, ValueError, tarfile.TarError) as error:
-    print("归档读取失败：%s" % error, file=sys.stderr)
+    print("не удалось прочитать архив：%s" % error, file=sys.stderr)
     sys.exit(1)
 STREAM_PY
 }
 volume_clear_and_extract() {
   local volume="$1" archive_dir="$2" archive_file="$3" prechecked="${4:-0}"
-  # 来自恢复入口的归档已经在停机前预检；本地回滚包仍须先验证再清空卷。
+  # Архив из точки восстановления уже проверен до остановки；Локальный пакет отката: сначала проверка, потом очистка volume。
   [[ "$prechecked" == "1" ]] || archive_members_safe "${archive_dir}/${archive_file}" || return 1
-  printf '清空并解压命名卷：%s（归档：%s）\n' "$volume" "$archive_file" >&2
+  printf 'Очистить и распаковать именованный volume：%s（архив：%s）\n' "$volume" "$archive_file" >&2
   if ! archive_normalized_stream "${archive_dir}/${archive_file}" |
     docker run --rm -i --read-only --network none \
       --security-opt no-new-privileges --cap-drop MKNOD \
@@ -6834,7 +7390,7 @@ restore_volume_exact() {
   [[ "$prechecked" == "1" ]] || archive_members_safe "${archive_dir}/${archive_file}" || return 1
   mkdir -p "$rollback_dir"
   if ((existed == 1)); then
-    printf '先备份新服务器上原有的数据卷：%s\n' "$volume" >&2
+    printf 'Сначала резервная копия прежних volume на новом сервере：%s\n' "$volume" >&2
     if ! docker run --rm \
       -v "${volume}:/from:ro" \
       -v "${rollback_dir}:/rollback" \
@@ -6843,8 +7399,8 @@ restore_volume_exact() {
     fi
   fi
 
-  # Write-ahead：清空卷之前先持久化回滚记录。即使此后收到 TERM，EXIT trap
-  # 也能知道该卷必须恢复；日志写入失败时目标数据仍未改动。
+  # Write-ahead：Перед очисткой volume — сохранить запись отката。даже если после этого получить TERM，EXIT trap
+  # Также понятно, что volume нужно восстановить；При сбое записи лога целевые данные ещё не изменены。
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
     printf '%s\t%s\t%s\n' "$volume" "$existed" "${rollback_dir}/${rollback_file}" \
       >>"${RESTORE_TRANSACTION_DIR}/volumes.tsv" || return 1
@@ -6857,9 +7413,9 @@ restore_volume_exact() {
     return 0
   fi
 
-  warn " 数据卷 ${volume} 恢复失败，正在还原原来的数据"
+  warn " том данных ${volume} восстановление не удалось，Восстанавливаются исходные данные"
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
-    # 全局事务持有回滚包；不要提前删除，让统一回滚按确定顺序处理。
+    # Глобальная транзакция держит пакет отката；не удалять заранее，Единый откат обрабатывает в фиксированном порядке。
     return 1
   fi
   if ((existed == 1)); then
@@ -6872,13 +7428,13 @@ restore_volume_exact() {
 }
 
 restore_data_with_diagnostics() {
-  # RESTORE_ACTIVE_DATA_LOG 必须是全局变量：bash 4.0/4.1 在函数内 exit 时会先
-  # 撤销 local 再执行 EXIT trap，trap 将读不到日志路径。
+  # RESTORE_ACTIVE_DATA_LOG должна быть глобальной переменной：bash 4.0/4.1 внутри функции exit сначала при
+  # отменить local затем выполнить EXIT trap，trap Путь к логу будет недоступен。
   local label="$1" logfile rc
   shift
-  # 有运行日志时，数据操作的输出直接追加进去；失败原因由调用方统一说明。
+  # когда есть журнал работы，Вывод операций с данными дописывать напрямую；Причину сбоя описывает вызывающая сторона。
   if [[ -n "${DM_LOG_FILE:-}" ]]; then
-    log_line "开始：${label}"
+    log_line "старт：${label}"
     RESTORE_ACTIVE_DATA_LOG="$DM_LOG_FILE"
     if "$@" >>"$DM_LOG_FILE" 2>&1; then
       RESTORE_ACTIVE_DATA_LOG=""
@@ -6887,13 +7443,13 @@ restore_data_with_diagnostics() {
       rc=$?
     fi
     RESTORE_ACTIVE_DATA_LOG=""
-    log_line "失败：${label}（退出码 ${rc}）"
+    log_line "сбой：${label}（код выхода ${rc}）"
     return "$rc"
   fi
-  # 日志置于迁移包旁，不混入包内校验清单，也不随事务回滚点一起删除。
-  # mktemp + umask 077 防止覆盖已有路径或泄露数据库文件信息。
+  # Лог рядом с пакетом миграции，Не смешивать с контрольным списком внутри пакета，И не удаляется вместе с точкой отката транзакции。
+  # mktemp + umask 077 Чтобы не перезаписать существующие пути и не раскрыть файлы БД。
   logfile="$(mktemp "${BUNDLE_DIR}/../docker-migrate-data.XXXXXX")" || {
-    warn "无法创建恢复诊断日志，尚未执行：$label"
+    warn "Не удалось создать диагностический лог восстановления，ещё не выполнено：$label"
     return 1
   }
   RESTORE_ACTIVE_DATA_LOG="$logfile"
@@ -6905,19 +7461,19 @@ restore_data_with_diagnostics() {
     rc=$?
   fi
   RESTORE_ACTIVE_DATA_LOG=""
-  printf '\n[错误详情] %s（退出码：%s）\n' "$label" "$rc" >&2
+  printf '\n[подробности ошибки] %s（код выхода：%s）\n' "$label" "$rc" >&2
   tail -n 20 "$logfile" >&2
-  printf '详细日志：%s\n' "$logfile" >&2
+  printf 'подробный журнал：%s\n' "$logfile" >&2
   return "$rc"
 } 202>&1 203>&2
 
 restore_diagnostic_output() {
-  # 数据操作中收到信号时，EXIT trap 仍处于日志重定向内。切回调用前的
-  # 输出，确保手动恢复模式下也能看见回滚进度和最终结果。
+  # При получении сигнала во время работы с данными，EXIT trap Всё ещё внутри перенаправления лога。вернуться к состоянию до вызова
+  # вывод，Чтобы в ручном режиме восстановления тоже были видны прогресс отката и итог。
   if [[ -n "${RESTORE_ACTIVE_DATA_LOG:-}" ]]; then
     exec 1>&202 2>&203
     [[ "$RESTORE_ACTIVE_DATA_LOG" == "${DM_LOG_FILE:-}" ]] ||
-      printf '详细日志：%s\n' "$RESTORE_ACTIVE_DATA_LOG" >&2
+      printf 'подробный журнал：%s\n' "$RESTORE_ACTIVE_DATA_LOG" >&2
   fi
 }
 
@@ -6944,8 +7500,8 @@ restore_bind_exact() {
   root_exec mkdir -p "$parent" || return 1
   root_exec rm -rf "$stage" "$old" || return 1
   root_exec mkdir -p "$stage" || return 1
-  # 结构预检保证成员不穿过链接写入；仅目标 staging 可写，容器根只读。
-  printf '解压绑定目录：%s（归档：%s）\n' "$host" "$archive" >&2
+  # Структурный префлайт: члены не должны писать через symlink；только цель staging записываемый，корень контейнера только для чтения。
+  printf 'распаковать bind-каталог：%s（архив：%s）\n' "$host" "$archive" >&2
   if ! archive_normalized_stream "$archive" |
     docker run --rm -i --read-only --network none \
       --security-opt no-new-privileges --cap-drop MKNOD \
@@ -6956,21 +7512,21 @@ restore_bind_exact() {
   fi
   staged="${stage}/${host#/}"
   if ! root_exec test -e "$staged" && ! root_exec test -L "$staged"; then
-    warn "归档中缺少绑定目录：$host"
+    warn "В архиве нет bind-каталога：$host"
     root_exec rm -rf "$stage" || true
     return 1
   fi
-  # bind 根本身若是链接，移动出 staging 后其相对语义会改变；拒绝这种歧义结构。
+  # bind если корень — ссылка，переместить из staging После этого относительная семантика изменится；Отклонить такую неоднозначную структуру。
   if root_exec test -L "$staged"; then
-    warn "拒绝使用符号链接作为绑定目录根：$host"
+    warn "Отклонять symlink в качестве корня bind-каталога：$host"
     root_exec rm -rf "$stage" || true
     return 1
   fi
   if root_exec test -e "$host" || root_exec test -L "$host"; then
     had_old=1
   fi
-  # Write-ahead：rename 旧路径之前先记下旧路径位置。回滚会以 old 是否存在
-  # 判断 rename 是否已经发生，因此“已记日志但尚未改动”也是安全状态。
+  # Write-ahead：rename Перед старым путём запомнить его позицию。откат будет old существует ли
+  # определение rename уже произошло ли，поэтому“Записано в лог, изменений пока нет”тоже безопасное состояние。
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
     printf '%s\t%s\t%s\n' "$host" "$had_old" "$old" \
       >>"${RESTORE_TRANSACTION_DIR}/binds.tsv" || {
@@ -6995,8 +7551,8 @@ restore_bind_exact() {
   fi
 }
 
-# 源端 bind 是软链接时，数据已恢复到真实路径；在原路径重建同一个链接，
-# 让容器按原挂载路径看到数据。新建的链接登记进 binds.tsv，回滚时删除。
+# исходная сторона bind если это симлинк，Данные восстановлены по реальному пути；Восстановить ту же ссылку по исходному пути，
+# Чтобы контейнер видел данные по прежнему mount。Новую ссылку зарегистрировать в binds.tsv，удалить при откате。
 restore_bind_link() {
   local link="$1" host="$2" current
   [[ -n "$link" ]] || return 0
@@ -7006,11 +7562,11 @@ restore_bind_link() {
     current="$(root_exec readlink -f "$link" 2>/dev/null || true)"
     [[ -z "$current" || "$current" != "$(root_exec readlink -f "$host" 2>/dev/null || true)" ]] ||
       return 0
-    warn " 新服务器上已有同名软链接 ${link}，但它指向 ${current:-未知}（应该指向 ${host}）"
+    warn " На новом сервере уже есть одноимённый symlink ${link}，но он указывает на ${current:-неизвестно}（должен указывать на ${host}）"
     return 1
   fi
   if root_exec test -e "$link"; then
-    warn " 新服务器上的 ${link} 已存在且不是软链接，无法让它指向迁移过来的目录 ${host}"
+    warn " на новом сервере ${link} Уже существует и не является символьной ссылкой，Нельзя направить на перенесённый каталог ${host}"
     return 1
   fi
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
@@ -7020,8 +7576,8 @@ restore_bind_link() {
   root_exec ln -s "$host" "$link"
 }
 
-# 按预检时的选择跳过的项目或容器所独占的数据卷与目录（每行“volume<TAB>名称”
-# 或“bind<TAB>路径”）。与其他容器共用的数据照常恢复。
+# Тома и каталоги, занятые проектами или контейнерами, пропущенными по выбору на префлайте（каждая строка“volume<TAB>имя”
+#  или “bind<TAB>путь”）。Общие с другими контейнерами данные восстанавливаются как обычно。
 restore_skipped_mounts() {
   decisions_present || return 0
   jq -rs --slurpfile d "$DM_RESTORE_DECISIONS" '
@@ -7048,8 +7604,8 @@ compose_networks_from_meta_all() {
     [[ -f "$f" ]] || continue
     proj="$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' "$f" 2>/dev/null || true)"
     [[ -n "$proj" ]] || continue
-    # 只有 manifest.projects 中实际按 Compose 恢复的项目才跳过 [E]；单容器
-    # Compose 会按独立容器恢复，其自定义网络仍必须在 [E] 精确创建。
+    # только manifest.projects фактически по Compose Пропуск только для восстановленного проекта [E]；один контейнер
+    # Compose Восстановление как отдельные контейнеры，Его пользовательская сеть по-прежнему обязательна [E] точное создание。
     jq -e --arg project "$proj" 'any(.projects[]?; .name == $project)' \
       "${BUNDLE_DIR}/manifest.json" >/dev/null 2>&1 || continue
     jq -r '.[0].NetworkSettings.Networks | keys[]?' "$f" 2>/dev/null || true
@@ -7077,13 +7633,13 @@ compose_cleanup_conflicting_network() {
   local proj_label net_label
   proj_label="$(docker network inspect -f '{{ index .Labels "com.docker.compose.project" }}' "$network_name" 2>/dev/null || true)"
   net_label="$(docker network inspect -f '{{ index .Labels "com.docker.compose.network" }}' "$network_name" 2>/dev/null || true)"
-  # 仅当网络属于当前项目（有 project label 且匹配）时才允许删除
-  # 空 proj_label 表示非 compose 网络（手动创建或外部共享），跳过删除
+  # Только если сеть относится к текущему проекту（ есть  project label и совпадать）удаление разрешено только когда
+  # пусто proj_label означает не- compose сеть（Создать вручную или внешний общий доступ），пропустить удаление
   if [[ -n "$proj_label" && -n "$net_label" && "$proj_label" == "$project" ]]; then
     if dm_quiet docker network rm "$network_name"; then
-      log_line "已清理旧网络：$network_name"
+      log_line "старая сеть очищена：$network_name"
     else
-      warn " · 无法清理网络：$network_name（可能仍被占用）"
+      warn " · не удаётся очистить сеть：$network_name（возможно всё ещё занято）"
     fi
   fi
 }
@@ -7133,17 +7689,17 @@ compose_prepare_networks() {
           "${BUNDLE_DIR}/manifest.json" | head -n1)"
         if [[ -n "$network_row" ]]; then
           if ! docker network inspect "$net" >/dev/null 2>&1; then
-            warn " · 检测到外部网络缺失，按迁移记录创建：$net"
+            warn " · Обнаружено отсутствие внешней сети，создать по записям миграции：$net"
           fi
           create_network_from_record "$network_row" || {
-            warn " · 外部网络无法按迁移记录准备：$net"
+            warn " · Внешнюю сеть нельзя подготовить по записям миграции：$net"
             return 1
           }
         elif ! docker network inspect "$net" >/dev/null 2>&1; then
-          warn " · 外部网络缺失且迁移包没有其配置，拒绝创建默认错误网络：$net"
+          warn " · Внешняя сеть отсутствует и в пакете нет её конфигурации，Отказ создавать сеть по умолчанию с ошибкой：$net"
           return 1
         else
-          warn " · 迁移包里没有网络 ${net} 的设置，沿用新服务器上已有的这个网络"
+          warn " · В пакете миграции нет сетей ${net} настройки，Использовать уже существующую сеть на новом сервере"
         fi
         ;;
       false)
@@ -7175,9 +7731,9 @@ create_network_from_record() {
   name="$(jq -r '.name' <<<"$row")"
   driver="$(jq -r '.driver // "bridge"' <<<"$row")"
   [[ -n "$name" && "$name" != "null" ]] || return 1
-  # 迁移前预检中选择了沿用新服务器上已有的同名网络。
+  # На префлайте выбрано использовать уже существующую на новом сервере сеть с тем же именем。
   if decision_listed reuse_network "$name" && docker network inspect "$name" >/dev/null 2>&1; then
-    log_line "按预检时的选择沿用已有网络：$name"
+    log_line "По выбору префлайта — использовать существующую сеть：$name"
     return 0
   fi
 
@@ -7208,13 +7764,13 @@ create_network_from_record() {
       }
     }')"
     if [[ "$actual_core" != "$desired_core" ]]; then
-      warn " 已存在同名但配置不同的网络：$name；为避免断开其他容器，不自动删除。"
+      warn " Уже есть сеть с тем же именем, но другой конфигурацией：$name；Чтобы не отключить другие контейнеры，не удалять автоматически。"
       return 1
     fi
     desired_labels="$(jq -cS '.labels // {}' <<<"$row")"
     actual_labels="$(docker network inspect "$name" | jq -cS '.[0].Labels // {}')"
     if [[ "$actual_labels" != "$desired_labels" ]]; then
-      warn " 网络 ${name} 已存在，只是标签和旧服务器不同，直接沿用，不做修改"
+      warn " сеть ${name} уже существует，Отличаются только метки и старый сервер，использовать напрямую，без изменений"
     fi
     return 0
   fi
@@ -7235,7 +7791,7 @@ create_network_from_record() {
 
   while IFS= read -r cfg; do
     [[ -n "$cfg" ]] || continue
-    # 迁移前预检中选择了让 Docker 自动选择网段。
+    # В предпроверке перед миграцией выбрано Docker автовыбор подсети。
     decision_listed auto_subnet "$name" && break
     subnet="$(jq -r '.Subnet // empty' <<<"$cfg")"
     ip_range="$(jq -r '.IPRange // empty' <<<"$cfg")"
@@ -7266,7 +7822,7 @@ transaction_acquire_lock() {
     if ! flock -n 201 2>/dev/null; then
       exec 201>&-
       RESTORE_LOCK_METHOD=""
-      warn "另一个恢复任务正在运行，请等它结束后再试。"
+      warn "Выполняется другая задача восстановления，Дождитесь завершения и повторите。"
       return 1
     fi
     return 0
@@ -7284,7 +7840,7 @@ transaction_acquire_lock() {
     fi
     if ! mkdir "$RESTORE_LOCK_DIR" 2>/dev/null; then
       RESTORE_LOCK_METHOD=""
-      warn "另一个恢复任务正在运行，请等它结束后再试。"
+      warn "Выполняется другая задача восстановления，Дождитесь завершения и повторите。"
       return 1
     fi
   fi
@@ -7388,7 +7944,7 @@ transaction_restore_files() {
         continue
       }
       if ! root_exec cp -a "$backup" "$destination"; then
-        warn " · Compose 配置文件回滚失败：$destination"
+        warn " · Compose Сбой отката файла конфигурации：$destination"
         rc=1
       fi
     fi
@@ -7402,8 +7958,8 @@ transaction_normalize_path() {
   [[ "$path" == /* ]] || path="${PWD}/${path}"
   while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
 
-  # macOS realpath 没有 GNU -m。先向上寻找最近的已存在祖先，用普通
-  # realpath/readlink/pwd -P 解析 symlink，再把不存在的尾部拼回并词法归一化。
+  # macOS realpath нет GNU -m。Сначала подняться к ближайшему существующему предку，обычным способом
+  # realpath/readlink/pwd -P разбор symlink，Снова дописать несуществующий хвост и нормализовать лексически。
   probe="$path"
   while [[ ! -e "$probe" && ! -L "$probe" ]]; do
     [[ "$probe" != "/" ]] || break
@@ -7429,7 +7985,7 @@ transaction_normalize_path() {
       parent="$(cd -P "$parent" 2>/dev/null && pwd -P)" || return 1
       resolved="${parent}/${base}"
     else
-      # 无法可靠解析 broken symlink 时必须 fail closed，不能退回易绕过的字符串比较。
+      # нельзя надёжно разобрать broken symlink обязательно при fail closed，Нельзя откатываться к легко обходимому сравнению строк。
       return 1
     fi
   fi
@@ -7465,12 +8021,12 @@ transaction_internal_paths_are_safe() {
   rollback_base="${RESTORE_ROLLBACK_BASE:-${HOME:-${BUNDLE_DIR}}/.docker_migrate_rollback}"
   lock_base="${RESTORE_LOCK_BASE:-${HOME:-${BUNDLE_DIR}}/.docker_migrate_locks}"
   local -a protected_paths=(
-    "迁移包所在目录" "$BUNDLE_DIR"
-    "还原资料目录" "$rollback_base"
-    "锁文件目录" "$lock_base"
+    "каталог с пакетом миграции" "$BUNDLE_DIR"
+    "восстановить каталог материалов" "$rollback_base"
+    "каталог файлов блокировки" "$lock_base"
   )
   if [[ -n "${RESTORE_SESSION_DIR:-}" ]]; then
-    protected_paths+=("下载目录" "$RESTORE_SESSION_DIR")
+    protected_paths+=("каталог загрузки" "$RESTORE_SESSION_DIR")
   fi
 
   while IFS= read -r host; do
@@ -7482,9 +8038,9 @@ transaction_internal_paths_are_safe() {
       protected="${protected_paths[$((protected_i + 1))]}"
       normalized_protected="$(transaction_normalize_path "$protected")" || return 1
       if mount_paths_overlap "$normalized_host" "$normalized_protected"; then
-        warn "挂载目录 ${host} 和${label}重叠，为避免覆盖，已在改动数据前停止"
-        warn "重叠的位置：$normalized_protected"
-        warn "请把 RESTORE_BASE、RESTORE_ROLLBACK_BASE、RESTORE_LOCK_BASE 设置到这个目录之外后重试。"
+        warn "bind-каталог ${host}  и ${label}перекрытие，чтобы не перезаписать，Остановлено до изменения данных"
+        warn "перекрывающиеся позиции：$normalized_protected"
+        warn "пожалуйста, укажите RESTORE_BASE、RESTORE_ROLLBACK_BASE、RESTORE_LOCK_BASE Укажите вне этого каталога и повторите。"
         return 1
       fi
     done
@@ -7498,11 +8054,11 @@ transaction_restore_container_state() {
   local name="$1" state="$2"
   case "$state" in
     running | restarting)
-      run_with_activity "启动目标端旧容器：$name" dm_quiet docker start "$name" || return 1
+      run_with_activity "Запустить старые контейнеры на целевой стороне：$name" dm_quiet docker start "$name" || return 1
       [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" == "true" ]]
       ;;
     paused)
-      run_with_activity "启动目标端旧容器：$name" dm_quiet docker start "$name" || return 1
+      run_with_activity "Запустить старые контейнеры на целевой стороне：$name" dm_quiet docker start "$name" || return 1
       dm_quiet docker pause "$name"
       ;;
   esac
@@ -7523,18 +8079,18 @@ transaction_quiesce_containers() {
   done
   ((${#stop_names[@]} > 0)) || return 0
 
-  run_with_activity "批量停止目标端容器（${#stop_names[@]} 个）" \
+  run_with_activity "Массовая остановка контейнеров на целевой стороне（${#stop_names[@]}  ）" \
     dm_quiet docker stop "${stop_names[@]}" || stop_rc=$?
   for name in "${stop_names[@]}"; do
     if ! running="$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" ||
       [[ "$running" != "false" ]]; then
-      warn " · 目标端容器未能停止或状态不可确认：$name"
+      warn " · Контейнер на целевой стороне не остановился или состояние неясно：$name"
       verify_rc=1
     fi
   done
   ((verify_rc == 0)) || return 1
   if ((stop_rc != 0)); then
-    warn " · docker stop 返回异常，但已确认所有目标端容器停止。"
+    warn " · docker stop вернулась ошибка，Но подтверждена остановка всех целевых контейнеров。"
   fi
   return 0
 }
@@ -7592,21 +8148,21 @@ transaction_remove_new_services() {
           if transaction_container_exists "$name"; then
             dm_quiet docker rm -f "$name" || true
             if transaction_container_exists "$name"; then
-              warn " · 本次新建的容器 ${name} 没能停止并删除"
+              warn " · Контейнеры, созданные в этой сессии ${name} Не удалось остановить и удалить"
               rc=1
             fi
           fi
         elif transaction_container_exists "$name"; then
-          # WAL 已写入但 rename 尚未发生；当前仍是原容器，不删除。
+          # WAL записано, но rename ещё не произошло；сейчас это по-прежнему исходный контейнер，не удалять。
           :
         else
-          warn " · 容器 ${name} 和它的备份都找不到了"
+          warn " · контейнер ${name} и его резервная копия не найдены"
           rc=1
         fi
       elif [[ "$had_old" == "0" ]]; then
         dm_quiet docker rm -f "$name" || true
         if transaction_container_exists "$name"; then
-          warn " · 本次新建的容器 ${name} 没能停止并删除"
+          warn " · Контейнеры, созданные в этой сессии ${name} Не удалось остановить и удалить"
           rc=1
         fi
       fi
@@ -7623,7 +8179,7 @@ transaction_remove_new_services() {
       done < <(docker ps -a --filter "label=com.docker.compose.project=${project}" --format '{{.ID}}')
       if [[ -n "$(docker ps -a --filter "label=com.docker.compose.project=${project}" \
         --format '{{.ID}}')" ]]; then
-        warn " · Compose 项目 ${project} 还有容器没能删除，为安全起见没有还原旧数据"
+        warn " · Compose проект ${project} Ещё контейнеры не удалены，Из соображений безопасности старые данные не восстановлены"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
@@ -7642,11 +8198,11 @@ transaction_restore_volumes() {
     if [[ "$existed" == "1" ]]; then
       if ! volume_clear_and_extract "$volume" "$(dirname "$rollback_file")" \
         "$(basename "$rollback_file")" 0; then
-        warn " · 数据卷 ${volume} 没能还原"
+        warn " · том данных ${volume} не удалось восстановить"
         rc=1
       fi
     elif docker volume inspect "$volume" >/dev/null 2>&1 && ! dm_quiet docker volume rm "$volume"; then
-      warn " · 本次新建的数据卷 ${volume} 没能删除"
+      warn " · Volume, созданные в этой сессии ${volume} не удалось удалить"
       rc=1
     fi
   done
@@ -7668,26 +8224,26 @@ transaction_restore_binds() {
       if root_exec test -e "$old" || root_exec test -L "$old"; then
         if root_exec test -e "$host" || root_exec test -L "$host"; then
           root_exec rm -rf "$host" || {
-            warn " · 无法移除本次恢复的绑定路径：$host"
+            warn " · Нельзя убрать bind-путь этой восстановления：$host"
             rc=1
             continue
           }
         fi
       elif root_exec test -e "$host" || root_exec test -L "$host"; then
-        # WAL 可能已写入但 rename 尚未发生，或本地失败处理已把旧路径移回。
+        # WAL возможно уже записано, но rename ещё не произошло，Или локальная обработка сбоя вернула старый путь。
         continue
       else
-        warn " · 目录 ${host} 和它的备份都找不到了"
+        warn " · каталог ${host} и его резервная копия не найдены"
         rc=1
         continue
       fi
       if ! root_exec mv "$old" "$host"; then
-        warn " · 绑定目录数据回滚失败：$host"
+        warn " · Сбой отката данных bind-каталога：$host"
         rc=1
       fi
     elif root_exec test -e "$host" || root_exec test -L "$host"; then
       root_exec rm -rf "$host" || {
-        warn " · 无法移除本次新建的绑定路径：$host"
+        warn " · Нельзя убрать новый bind-путь этой восстановления：$host"
         rc=1
       }
     fi
@@ -7707,26 +8263,26 @@ transaction_restore_standalones() {
       if [[ -n "$backup" ]] && transaction_container_exists "$backup"; then
         dm_quiet docker rm -f "$name" || true
         if ! rename_container_with_retry "$backup" "$name"; then
-          warn " · 旧容器 ${name} 没能改回原名，它现在叫 ${backup}"
+          warn " · прежний контейнер ${name} не удалось вернуть исходное имя，теперь называется ${backup}"
           rc=1
           continue
         fi
         restored_from_backup=1
       elif ! transaction_container_exists "$name"; then
-        warn " · 旧容器 ${name} 和它的备份都找不到了"
+        warn " · прежний контейнер ${name} и его резервная копия не найдены"
         rc=1
         continue
       fi
       if ((restored_from_backup == 1)); then
         network_file="${RESTORE_TRANSACTION_DIR}/standalone_networks/${name}.json"
         if ! restore_container_networks "$name" "$network_file"; then
-          warn " · 旧单容器网络恢复失败：$name"
+          warn " · Не удалось восстановить старую сеть одного контейнера：$name"
           rc=1
           continue
         fi
       fi
       if [[ "$restore_running" == "1" ]] && ! transaction_restore_container_state "$name" "$state"; then
-        warn " · 无法恢复旧单容器运行状态：$name ($state)"
+        warn " · Не удалось восстановить состояние одного старого контейнера：$name ($state)"
         rc=1
       fi
     fi
@@ -7743,11 +8299,11 @@ transaction_restore_compose() {
     rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
     if grep -Fxq "$project" "${RESTORE_TRANSACTION_DIR}/compose_replaced.list"; then
       if ! compose_restore_rollback "$project" "$rollback_dir" "$restore_running"; then
-        warn " · Compose 项目 ${project} 没能自动还原，还原资料在：${rollback_dir}"
+        warn " · Compose проект ${project} не удалось автоматически откатить，материалы отката в：${rollback_dir}"
         rc=1
       fi
     elif ! compose_restore_existing_states "$project" "$rollback_dir" "$restore_running"; then
-      warn " · Compose 原容器运行状态恢复失败：$project"
+      warn " · Compose Не удалось восстановить исходное состояние контейнера：$project"
       rc=1
     fi
   done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
@@ -7760,7 +8316,7 @@ transaction_restore_shared() {
   while IFS=$'\t' read -r name state; do
     [[ -n "$name" ]] || continue
     if ! transaction_restore_container_state "$name" "$state"; then
-      warn " · 无法恢复共享挂载容器状态：$name ($state)"
+      warn " · Не удалось восстановить состояние контейнера с общим mount：$name ($state)"
       rc=1
     fi
   done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
@@ -7776,7 +8332,7 @@ transaction_cleanup_artifacts() {
       [[ -n "$backup" ]] || continue
       if ! dm_quiet docker rm -f "$backup"; then
         if ! docker info >/dev/null 2>&1 || transaction_container_exists "$backup"; then
-          warn " · 用于还原的旧容器 ${backup} 没能删除"
+          warn " · Старые контейнеры для отката ${backup} не удалось удалить"
           rc=1
         fi
       fi
@@ -7792,7 +8348,7 @@ transaction_cleanup_artifacts() {
         if ! dm_quiet docker image rm "$image"; then
           if ! docker info >/dev/null 2>&1 ||
             docker image inspect "$image" >/dev/null 2>&1; then
-            warn " · 无法清理 Compose 回滚镜像：$image"
+            warn " · невозможно очистить Compose откат образа：$image"
             rc=1
           fi
         fi
@@ -7803,7 +8359,7 @@ transaction_cleanup_artifacts() {
     while IFS=$'\t' read -r volume existed rollback_file; do
       [[ "$existed" == "1" ]] || continue
       if ! rm -f "$rollback_file"; then
-        warn " · 无法清理命名卷回滚包：$rollback_file"
+        warn " · Не удалось очистить пакет отката именованного volume：$rollback_file"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/volumes.tsv"
@@ -7812,27 +8368,27 @@ transaction_cleanup_artifacts() {
     while IFS=$'\t' read -r host had_old old; do
       [[ "$had_old" == "1" ]] || continue
       if ! root_exec rm -rf "$old"; then
-        warn " · 用于还原的旧目录 ${old} 没能删除"
+        warn " · Старые каталоги для отката ${old} не удалось удалить"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/binds.tsv"
   fi
   if ! root_exec rm -rf "${RESTORE_TRANSACTION_DIR}/file_backups"; then
-    warn " · 临时备份文件没能删除：${RESTORE_TRANSACTION_DIR}/file_backups"
+    warn " · Временный файл резервной копии не удалён：${RESTORE_TRANSACTION_DIR}/file_backups"
     rc=1
   fi
 
-  # 清理失败时保留所有事务清单。提交后的 EXIT handler 会将该目录报告为
-  # FAILED_POST_COMMIT 的待清理资料，便于定位尚未删除的回滚点。
+  # При сбое очистки сохранить все списки транзакций。после фиксации EXIT handler Этот каталог будет отмечен как
+  # FAILED_POST_COMMIT материалы, ожидающие очистки，Чтобы найти ещё не удалённые точки отката。
   return "$rc"
 }
 
 transaction_rollback() {
   local name state project had_old services_quiet=1 data_ok=1 rc=0 preserve_compose=0
   ((TRANSACTION_ACTIVE == 1)) || return 0
-  warn "恢复失败，正在把服务和数据还原到恢复前的状态……"
+  warn "восстановление не удалось，Восстанавливаем службы и данные к состоянию до восстановления……"
 
-  # 提交阶段若某个共享写入者重启失败，先重新静默已经启动的写入者。
+  # Если на этапе commit не удалось перезапустить общего писателя，Сначала снова заглушить уже запущенных писателей。
   if [[ -f "${RESTORE_TRANSACTION_DIR}/shared.tsv" ]]; then
     while IFS=$'\t' read -r name state; do
       [[ -n "$name" ]] || continue
@@ -7840,33 +8396,33 @@ transaction_rollback() {
     done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
   fi
 
-  run_with_activity "自动回滚：停止并移除本次新服务" \
+  run_with_activity "автооткат：Остановить и удалить новые сервисы этой сессии" \
     transaction_remove_new_services || services_quiet=0
   if ((services_quiet == 1)); then
-    # 目标文件最后写入、但可能位于已替换 bind 内；严格按修改逆序回滚，
-    # 先撤销单文件覆盖，再整体换回 bind，最后恢复 volume。
-    run_with_activity "自动回滚：恢复被替换的配置文件" \
+    # Целевой файл записывается последним、Но может находиться в уже заменённом bind внутри；Откат строго в обратном порядке изменений，
+    # Сначала отменить перезапись одного файла，затем вернуть целиком bind，финальное восстановление volume。
+    run_with_activity "автооткат：Восстановить заменённые файлы конфигурации" \
       transaction_restore_files || data_ok=0
-    run_with_activity "自动回滚：恢复绑定目录数据" \
+    run_with_activity "автооткат：Восстановить данные bind-каталога" \
       transaction_restore_binds || data_ok=0
-    run_with_activity "自动回滚：恢复命名卷数据" \
+    run_with_activity "автооткат：восстановить данные именованного тома" \
       transaction_restore_volumes || data_ok=0
     ((data_ok == 1)) || rc=1
 
-    say "[进度] 自动回滚：恢复旧 Compose 项目"
+    say "[прогресс] автооткат：восстановить старое Compose проект"
     transaction_restore_compose "$data_ok" || rc=1
-    say "[进度] 自动回滚：恢复旧独立容器"
+    say "[прогресс] автооткат：восстановить старый отдельный контейнер"
     transaction_restore_standalones "$data_ok" || rc=1
     if ((data_ok == 1)); then
-      say "[进度] 自动回滚：恢复共享挂载写入者"
+      say "[прогресс] автооткат：Восстановить писателей общего mount"
       transaction_restore_shared || rc=1
     else
-      warn "数据回滚不完整，旧服务与共享写入者保持停止，请按回滚目录人工处理。"
+      warn "откат данных неполный，Старые службы и общие писатели остаются остановленными，Обработайте вручную по каталогу отката。"
     fi
   else
     rc=1
     data_ok=0
-    warn "新启动的容器没能全部停止，为安全起见没有还原旧数据，还原资料已全部保留，请人工处理。"
+    warn "Не все только что запущенные контейнеры остановились，Из соображений безопасности старые данные не восстановлены，Все материалы восстановления сохранены，обработайте вручную。"
   fi
 
   if ((rc == 0)); then
@@ -7878,24 +8434,24 @@ transaction_rollback() {
       fi
     done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
     if ((preserve_compose == 1)); then
-      # Compose 会把实际配置文件路径写入容器 labels。回滚后的容器仍引用这里的
-      # config.yml/images.yml，因此保留这些小文件，后续迁移才能再次建立回滚点。
+      # Compose Запишет в контейнер фактический путь к конфигу labels。Контейнеры после отката всё ещё ссылаются сюда
+      # config.yml/images.yml，Поэтому сохраняются эти небольшие файлы，Только так следующая миграция снова создаст точку отката。
       if ! transaction_cleanup_artifacts 1; then
-        warn "部分还原资料没能清理，已保留在：$RESTORE_TRANSACTION_DIR"
+        warn "Часть материалов восстановления не очищена，сохранено в：$RESTORE_TRANSACTION_DIR"
       fi
-      warn "新服务器上原来的服务和数据已经全部还原。"
-      warn "Compose 回滚配置需随旧容器保留：$RESTORE_TRANSACTION_DIR"
+      warn "Исходные службы и данные на новом сервере полностью восстановлены。"
+      warn "Compose Конфигурацию отката нужно сохранить вместе со старыми контейнерами：$RESTORE_TRANSACTION_DIR"
     else
       if transaction_cleanup_artifacts; then
         rm -rf "$RESTORE_TRANSACTION_DIR" ||
-          warn "已还原到恢复前的状态，但临时文件夹没能删除：$RESTORE_TRANSACTION_DIR"
+          warn "Откат к состоянию до восстановления，Но временную папку удалить не удалось：$RESTORE_TRANSACTION_DIR"
       else
-        warn "回滚已完成，但部分无用回滚资料未能清理：$RESTORE_TRANSACTION_DIR"
+        warn "откат завершён，Но часть ненужных материалов отката не очищена：$RESTORE_TRANSACTION_DIR"
       fi
-      warn "新服务器上原来的服务和数据已经全部还原。"
+      warn "Исходные службы и данные на новом сервере полностью восстановлены。"
     fi
   else
-    warn "自动回滚未完全成功，已保留回滚目录：$RESTORE_TRANSACTION_DIR"
+    warn "автооткат завершился не полностью，каталог отката сохранён：$RESTORE_TRANSACTION_DIR"
   fi
   TRANSACTION_ACTIVE=0
   transaction_release_lock
@@ -7908,8 +8464,8 @@ transaction_exit_handler() {
   trap - EXIT INT TERM
   restore_diagnostic_output
 
-  # RESTORE_COMMIT_STARTED 是唯一的不可逆提交点。它置位后绝不再回滚，即使
-  # TRANSACTION_ACTIVE 尚未来得及清零或清理过程中收到 INT/TERM。
+  # RESTORE_COMMIT_STARTED Единственная необратимая точка commit。После установки флага откат больше не выполняется，даже если
+  # TRANSACTION_ACTIVE Не успели обнулить или пришёл сигнал во время очистки INT/TERM。
   if ((RESTORE_COMMIT_STARTED == 1)); then
     transaction_release_lock || true
     if ((original_rc == 0)); then
@@ -7949,7 +8505,7 @@ transaction_prepare() {
   local -a quiesce_names=()
 
   case "$policy" in replace | skip | fail) ;; *)
-    warn "RESTORE_EXISTING 值无效：$policy（应为 replace、skip 或 fail）"
+    warn "RESTORE_EXISTING недопустимое значение：$policy（должно быть replace、skip  или  fail）"
     return 1
     ;;
   esac
@@ -7980,13 +8536,13 @@ transaction_prepare() {
   done < <(jq -r '.runs[]' manifest.json)
 
   if [[ "$policy" == "fail" && "$existing_targets" -gt 0 ]]; then
-    warn "新服务器上已经有同名的服务，RESTORE_EXISTING=fail 不允许替换，已停止（没有改动任何数据）。"
+    warn "На новом сервере уже есть служба с тем же именем，RESTORE_EXISTING=fail замена запрещена，остановлен（Данные не изменялись）。"
     transaction_release_lock
     trap restore_nontransaction_exit_handler EXIT
     return 1
   fi
   if [[ "$policy" == "skip" && "$has_data" == "1" && "$existing_targets" -gt 0 ]]; then
-    warn "RESTORE_EXISTING=skip 时无法判断共用的数据属于谁；迁移包里有数据卷或目录，为避免覆盖已有数据，已停止。"
+    warn "RESTORE_EXISTING=skip Нельзя определить, чьи общие данные；В пакете миграции есть volume или каталоги，Чтобы не перезаписать существующие данные，остановлен。"
     transaction_release_lock
     trap restore_nontransaction_exit_handler EXIT
     return 1
@@ -7998,7 +8554,7 @@ transaction_prepare() {
     elif command -v docker-compose >/dev/null 2>&1; then
       COMPOSE_IMPL="legacy"
     else
-      warn "新服务器没有安装 Docker Compose，已停止（没有改动任何数据）。"
+      warn "на новом сервере не установлено Docker Compose，остановлен（Данные не изменялись）。"
       transaction_release_lock
       trap restore_nontransaction_exit_handler EXIT
       return 1
@@ -8042,9 +8598,9 @@ transaction_prepare() {
         continue
       fi
       rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
-      say "备份新服务器上已有的 Compose 项目：$project"
+      say "Резервная копия того, что уже есть на новом сервере Compose проект：$project"
       if ! compose_capture_rollback_metadata "$project" "$rollback_dir"; then
-        warn " · 无法备份新服务器上已有的 Compose 项目 ${project}，已停止（它仍在正常运行）"
+        warn " · Нельзя сделать бэкап существующего на новом сервере Compose проект ${project}，остановлен（он всё ещё работает）"
         transaction_discard_prepared
         return 1
       fi
@@ -8088,7 +8644,7 @@ transaction_prepare() {
     SELECTED_TRANSACTION_BINDS+=("$name")
   done < <(jq -r '.binds[] | .host, (.link // empty)' manifest.json)
 
-  # restore.sh 也可在挂载 Docker socket 的工具容器中运行；绝不能把执行自身停掉。
+  # restore.sh также при монтировании Docker socket В служебном контейнере инструмента；Нельзя останавливать собственный процесс выполнения。
   if docker container inspect "$(hostname)" >/dev/null 2>&1; then
     self_container_name="$(docker inspect -f '{{.Name}}' "$(hostname)" 2>/dev/null | sed 's#^/##')"
   fi
@@ -8119,12 +8675,12 @@ transaction_prepare() {
     done < <(jq -c '.[0].Mounts[]?' <<<"$inspect")
     if ((matched == 1)); then
       if [[ -n "$self_container_name" && "$name" == "$self_container_name" ]]; then
-        warn " · 恢复脚本运行容器共享目标路径，保持自身运行：$name"
+        warn " · Скрипт восстановления использует общие пути контейнеров，продолжать работать：$name"
         continue
       fi
       case ",${RESTORE_IGNORE_CONTAINERS:-${DOCKER_MIGRATE_IGNORE_CONTAINERS:-}}," in
         *,"$name",*)
-          warn " · 已显式忽略共享挂载容器：$name"
+          warn " · Контейнеры с общим mount явно пропущены：$name"
           continue
           ;;
       esac
@@ -8146,21 +8702,21 @@ transaction_prepare() {
   if ! transaction_build_quiesce_list \
     "${RESTORE_TRANSACTION_DIR}/shared.tsv" \
     "${RESTORE_TRANSACTION_DIR}/managed_names.list" "$quiesce_list_file"; then
-    warn "无法确定需要临时停止哪些容器，已停止（没有停止服务，也没有写入数据）。"
+    warn "Нельзя заранее сказать, какие контейнеры временно остановить，остановлен（службу не останавливали，данные также не записаны）。"
     return 1
   fi
   mapfile -t quiesce_names <"$quiesce_list_file"
   for name in "${quiesce_names[@]}"; do
-    say "临时停止新服务器上的容器：$name"
+    say "Временно остановить контейнеры на новом сервере：$name"
   done
   transaction_quiesce_containers "${quiesce_names[@]}" || return 1
 
-  # 所有目标服务及共享写入者停止后再提交 writable layer，使容器快照与
-  # 随后建立的 volume/bind 数据回滚点处于同一个静默窗口。
+  # Фиксировать только после остановки всех целевых служб и совместных писателей writable layer，чтобы снимок контейнера и
+  # созданные затем volume/bind Точка отката данных в одном тихом окне。
   while IFS=$'\t' read -r project had_old; do
     [[ "$had_old" == "1" ]] || continue
     rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
-    say "保存已停止的旧 Compose 容器镜像：$project"
+    say "сохранить остановленный старый Compose образ контейнера：$project"
     compose_capture_rollback_images "$rollback_dir" || return 1
   done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
 }
@@ -8172,56 +8728,56 @@ transaction_commit() {
     while IFS=$'\t' read -r name state; do
       [[ -n "$name" ]] || continue
       if ! transaction_restore_container_state "$name" "$state"; then
-        warn " · 新服务已验证，但共享挂载容器无法恢复：$name"
+        warn " · новая служба проверена，Но контейнеры с общим mount восстановить нельзя：$name"
         shared_ok=0
       fi
     done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
   fi
   ((shared_ok == 1)) || return 1
 
-  # 这是不可逆提交点：新服务及数据已验证，共享写入者也已恢复。
-  # EXIT handler 始终保持不变，只用这一条赋值区分“可回滚”与“已提交”；
-  # 因此 INT/TERM 不会落入 trap 切换或两个状态变量之间的竞态窗口。
-  RESTORE_STAGE="清理还原资料"
+  # Это необратимая точка commit：Новые сервисы и данные проверены，Общие писатели тоже восстановлены。
+  # EXIT handler всегда остаётся неизменным，Различать только этим присвоением“можно откатить” и “зафиксировано”；
+  # поэтому INT/TERM не попадёт в trap Гонка между переключением и двумя переменными состояния。
+  RESTORE_STAGE="очистить восстановленные материалы"
   RESTORE_COMMIT_STARTED=1
   TRANSACTION_ACTIVE=0
-  if ! run_with_activity "提交事务：清理旧容器、镜像和数据回滚点" \
+  if ! run_with_activity "фиксация транзакции：очистка прежних контейнеров、Точка отката образа и данных" \
     transaction_cleanup_artifacts; then
-    warn "服务与数据已恢复，但部分旧回滚资料清理失败：$RESTORE_TRANSACTION_DIR"
+    warn "Сервисы и данные восстановлены，Но часть старых материалов отката не очищена：$RESTORE_TRANSACTION_DIR"
     return 1
   fi
-  if ! run_with_activity "提交事务：删除临时事务目录" \
+  if ! run_with_activity "фиксация транзакции：Удалить временный каталог транзакции" \
     rm -rf "$RESTORE_TRANSACTION_DIR"; then
-    warn "服务和数据已经恢复，但临时文件夹没能删除：$RESTORE_TRANSACTION_DIR"
+    warn "Сервисы и данные восстановлены，Но временную папку удалить не удалось：$RESTORE_TRANSACTION_DIR"
     return 1
   fi
   RESTORE_TRANSACTION_DIR=""
   export RESTORE_TRANSACTION_DIR
   transaction_release_lock
-  RESTORE_STAGE="完成"
-  say "所有服务和数据都已验证通过。"
+  RESTORE_STAGE="готово"
+  say "Все службы и данные проверены успешно。"
 }
 trap restore_nontransaction_exit_handler EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-RESTORE_STAGE="校验迁移包"
-restore_stage 1 "检查迁移包"
+RESTORE_STAGE="проверить пакет миграции"
+restore_stage 1 "проверить пакет миграции"
 if [[ "${RESTORE_CHECKSUM_VERIFIED:-0}" != "1" ]]; then
-  if ! run_with_activity "校验每个文件" verify_bundle_checksums "$BUNDLE_DIR"; then
-    error_user "迁移包文件校验失败，拒绝恢复" "请在旧服务器重新运行备份"
+  if ! run_with_activity "проверка каждого файла" verify_bundle_checksums "$BUNDLE_DIR"; then
+    error_user "проверка файлов пакета не прошла，отклонить восстановление" "заново создайте резервную копию на исходном сервере"
     exit 1
   fi
 fi
 if ! bundle_manifest_is_safe "$BUNDLE_DIR"; then
-  error_user "迁移包里的清单文件有问题（格式不对或包含不安全的路径），已拒绝恢复" "请用最新版脚本在旧服务器重新运行备份"
+  error_user "манифест в пакете повреждён（неверный формат или небезопасные пути），восстановление отклонено" "создайте резервную копию свежей версией скрипта на исходном сервере"
   exit 1
 fi
 if ! transaction_internal_paths_are_safe; then
   exit 1
 fi
 
-# 在迁移包目录手动执行时也做迁移前预检（由主脚本调用时已在下载前做过）。
+# При ручном запуске в каталоге пакета миграции тоже выполнять префлайт（При вызове из главного скрипта префлайт уже был до загрузки）。
 if [[ "${DM_PREFLIGHT_DONE:-0}" != "1" && "${RESTORE_SKIP_PREFLIGHT:-0}" != "1" && -f plan.json ]]; then
   DM_RESTORE_DECISIONS="$(mktemp "${TMPDIR:-/tmp}/docker-migrate-decisions.XXXXXX")"
   printf '{}\n' >"$DM_RESTORE_DECISIONS"
@@ -8232,10 +8788,10 @@ if [[ "${DM_PREFLIGHT_DONE:-0}" != "1" && "${RESTORE_SKIP_PREFLIGHT:-0}" != "1" 
 fi
 RESTORE_SKIPPED_MOUNTS="$(restore_skipped_mounts)"
 
-RESTORE_STAGE="检查数据备份文件"
+RESTORE_STAGE="проверка файлов резервной копии данных"
 if jq -e '(.volumes | length) > 0 or (.binds | length) > 0' manifest.json >/dev/null &&
   ! command -v python3 >/dev/null 2>&1; then
-  error_user "缺少 python3（尚未停止服务或修改数据）" "安装 python3，或使用主脚本「下载备份并恢复」自动安装依赖"
+  error_user "отсутствует python3（Сервис ещё не остановлен и данные не изменены）" "установка python3，или использовать главный скрипт「скачать резервную копию и восстановить」автоматически установить зависимости"
   exit 1
 fi
 if jq -e '.volumes|length>0' manifest.json >/dev/null 2>&1; then
@@ -8243,11 +8799,11 @@ if jq -e '.volumes|length>0' manifest.json >/dev/null 2>&1; then
     vname="$(jq -r '.name' <<<"$row")"
     file="vol_${vname}.tgz"
     if [[ ! -f "volumes/$file" ]]; then
-      error_user "迁移包缺少数据卷 ${vname} 的备份文件" "请在旧服务器重新运行备份"
+      error_user "В пакете миграции нет volume ${vname}  файл резервной копии " "заново создайте резервную копию на исходном сервере"
       FAILED_VOLUMES+=("$vname")
-    elif ! run_with_activity "检查卷 ${vname}" \
+    elif ! run_with_activity "проверить том ${vname}" \
       archive_members_safe "volumes/$file"; then
-      error_user "数据卷 ${vname} 的备份文件结构异常" "请在旧服务器重新运行备份"
+      error_user "том данных ${vname} Аномальная структура файла резервной копии" "заново создайте резервную копию на исходном сервере"
       FAILED_VOLUMES+=("$vname")
     fi
   done < <(jq -c '.volumes[]' manifest.json)
@@ -8258,13 +8814,13 @@ if jq -e '.binds|length>0' manifest.json >/dev/null 2>&1; then
     file="$(jq -r '.file' <<<"$row")"
     bind_prefix="${host#/}"
     if bind_path_is_system "$host"; then
-      say "跳过宿主机系统路径，只重建挂载、不覆盖目标端：$host"
+      say "Пропустить системные пути хоста，восстанавливать только монтирования、не перезаписывать целевую сторону：$host"
     elif [[ ! -f "binds/$file" ]]; then
-      error_user "迁移包缺少挂载目录 ${host} 的备份文件" "请在旧服务器重新运行备份"
+      error_user "В пакете миграции нет каталогов mount ${host}  файл резервной копии " "заново создайте резервную копию на исходном сервере"
       FAILED_BINDS+=("$host")
-    elif ! run_with_activity "检查目录 ${host}" \
+    elif ! run_with_activity "проверить каталог ${host}" \
       archive_members_safe "binds/$file" "$bind_prefix"; then
-      error_user "挂载目录 ${host} 的备份文件结构异常" "请在旧服务器重新运行备份"
+      error_user "bind-каталог ${host} Аномальная структура файла резервной копии" "заново создайте резервную копию на исходном сервере"
       FAILED_BINDS+=("$host")
     fi
   done < <(jq -c '.binds[]' manifest.json)
@@ -8273,56 +8829,56 @@ if ((${#FAILED_VOLUMES[@]} > 0 || ${#FAILED_BINDS[@]} > 0)); then
   print_failure_summary
   exit 1
 fi
-stage_end "$(jq -r '"\(.volumes | length) 个卷 · \(.binds | length) 个目录"' manifest.json)"
+stage_end "$(jq -r '"\(.volumes | length)  томов · \(.binds | length)  каталогов"' manifest.json)"
 
-RESTORE_STAGE="加载镜像"
-restore_stage 2 "加载镜像"
+RESTORE_STAGE="загрузка образов"
+restore_stage 2 "загрузка образов"
 if [[ -f images.tar ]]; then
   images_count_file="$(mktemp "${TMPDIR:-/tmp}/docker-migrate-load.XXXXXX")"
-  DM_PROGRESS_HINT="镜像较大时需要几分钟，请耐心等待" \
-    run_with_progress "加载镜像" "count:${images_count_file}" "$(progress_file_size images.tar)" \
+  DM_PROGRESS_HINT="большой образ может качаться несколько минут，пожалуйста, подождите" \
+    run_with_progress "загрузка образов" "count:${images_count_file}" "$(progress_file_size images.tar)" \
     restore_load_images images.tar "$images_count_file" ||
-    warn_user "部分镜像加载失败，创建容器时会尝试在线拉取"
+    warn_user "Часть образов не загружена，При создании контейнера попытка pull онлайн"
   rm -f "$images_count_file" "${images_count_file}.tmp"
   stage_end "$(human "$(progress_file_size images.tar)")"
 else
-  warn_user "迁移包里没有镜像，创建容器时会在线拉取"
+  warn_user "В пакете миграции нет образов，При создании контейнера — загрузка образа из сети"
   stage_end
 fi
 
-RESTORE_STAGE="备份新服务器上已有的服务"
-restore_stage 3 "备份已有服务"
+RESTORE_STAGE="Резервная копия существующих служб на новом сервере"
+restore_stage 3 "резервное копирование существующих служб"
 if jq -e '(.volumes | length) > 0 or (.binds | length) > 0' manifest.json >/dev/null &&
   ! docker image inspect alpine:3.20 >/dev/null 2>&1; then
-  DM_PROGRESS_HINT="正在从 Docker Hub 下载，网络较慢时可能需要几分钟" \
-    run_with_activity "拉取卷操作镜像 alpine:3.20" dm_quiet docker pull alpine:3.20 || {
-    fail_with_output "无法拉取卷操作镜像 alpine:3.20（尚未修改任何数据）" "$(log_tail_text 10)" \
-      "检查服务器能否访问 Docker Hub，或先手动执行 docker pull alpine:3.20"
+  DM_PROGRESS_HINT="загрузка из Docker Hub скачивание，при медленной сети может занять несколько минут" \
+    run_with_activity "Загрузить образ для операций с volume alpine:3.20" dm_quiet docker pull alpine:3.20 || {
+    fail_with_output "Не удалось загрузить образ для операций с volume alpine:3.20（Данные ещё не изменялись）" "$(log_tail_text 10)" \
+      "Проверить доступность сервера Docker Hub，или сначала выполнить вручную docker pull alpine:3.20"
     exit 1
   }
 fi
 transaction_prepare
 stage_end
 
-RESTORE_STAGE="恢复数据卷"
-restore_stage 4 "恢复数据"
+RESTORE_STAGE="восстановление тома"
+restore_stage 4 "восстановление данных"
 if jq -e '.volumes|length>0' manifest.json >/dev/null 2>&1; then
   mkdir -p volumes
   while IFS= read -r row; do
     vname=$(jq -r '.name' <<<"$row")
     file="vol_${vname}.tgz"
     if [[ ! -f "volumes/$file" ]]; then
-      error_user "迁移包缺少数据卷 ${vname} 的备份文件" "请在旧服务器重新运行备份"
+      error_user "В пакете миграции нет volume ${vname}  файл резервной копии " "заново создайте резервную копию на исходном сервере"
       FAILED_VOLUMES+=("$vname")
       break
     fi
     if decision_listed keep_volumes "$vname" || restore_mount_skipped volume "$vname"; then
-      say "按预检时的选择不写入数据卷：${vname}"
+      say "По выбору префлайта — не писать в volume：${vname}"
       continue
     fi
-    say "恢复数据卷：${vname}"
-    # 使用备份时记录的 driver 和 options 创建卷；同名卷已存在时必须先
-    # 核对后端，绝不能把 NFS/plugin 数据误写进碰巧同名的 local 卷。
+    say "восстановление тома：${vname}"
+    # Использовать записанное при резервном копировании driver  и  options создать том；Если volume с таким именем уже есть — сначала
+    # сверить с бэкендом，ни в коем случае не NFS/plugin Данные ошибочно записаны в совпавший по имени local том。
     v_driver=$(jq -r '.driver // "local"' <<<"$row")
     desired_volume_opts="$(jq -cS '.opts // {}' <<<"$row")"
     volume_existed=0
@@ -8332,8 +8888,8 @@ if jq -e '.volumes|length>0' manifest.json >/dev/null 2>&1; then
       actual_volume_opts="$(docker volume inspect "$vname" | jq -cS '.[0].Options // {}')"
       if [[ "$actual_volume_driver" != "$v_driver" ||
         "$actual_volume_opts" != "$desired_volume_opts" ]]; then
-        error_user "已存在同名但驱动或参数不同的数据卷 ${vname}，拒绝覆盖" \
-          "确认新服务器上的这个卷可以删除后，执行 docker volume rm ${vname} 再重试"
+        error_user "Уже есть том с тем же именем, но другим драйвером или параметрами ${vname}，отказ от перезаписи" \
+          "После подтверждения, что этот volume на новом сервере можно удалить，выполнение docker volume rm ${vname} повторите снова"
         FAILED_VOLUMES+=("$vname")
         break
       fi
@@ -8345,30 +8901,30 @@ if jq -e '.volumes|length>0' manifest.json >/dev/null 2>&1; then
       done
       volume_create_args+=("$vname")
       if ! dm_quiet "${volume_create_args[@]}"; then
-        fail_with_output "数据卷 ${vname} 创建失败（驱动 ${v_driver}）" "$(log_tail_text 10)" \
-          "非 local 驱动的卷需要先在新服务器安装对应的卷插件"
+        fail_with_output "том данных ${vname} создание не удалось（драйвер ${v_driver}）" "$(log_tail_text 10)" \
+          "не / не- local Тома с драйвером: сначала на новом сервере установить соответствующий volume plugin"
         FAILED_VOLUMES+=("$vname")
         break
       fi
     fi
-    if ! run_with_activity "卷 ${vname}" \
-      restore_data_with_diagnostics "命名卷：$vname" \
+    if ! run_with_activity "том ${vname}" \
+      restore_data_with_diagnostics "именованный том：$vname" \
       restore_volume_exact "$vname" "$PWD/volumes" "$file" \
       "${RESTORE_TRANSACTION_DIR}/volume_data" "$volume_existed" 1; then
-      fail_with_output "恢复数据卷 ${vname} 失败" "$(log_tail_text 20)"
+      fail_with_output "восстановление тома ${vname} сбой" "$(log_tail_text 20)"
       FAILED_VOLUMES+=("$vname")
       break
     fi
   done < <(jq -c '.volumes[]' manifest.json)
 fi
 
-# 不覆盖后续绑定目录，也不让 RESTORE_STAGE 掩盖真正失败的数据卷阶段。
+# Не перезаписывать последующие bind-каталоги，также не позволять RESTORE_STAGE Скрывает настоящий сбой этапа volume。
 if ((${#FAILED_VOLUMES[@]} > 0)); then
   print_failure_summary
   exit 1
 fi
 
-RESTORE_STAGE="恢复挂载目录"
+RESTORE_STAGE="восстановление bind-каталога"
 if jq -e '.binds|length>0' manifest.json >/dev/null 2>&1; then
   mkdir -p binds
   while IFS= read -r row; do
@@ -8377,39 +8933,39 @@ if jq -e '.binds|length>0' manifest.json >/dev/null 2>&1; then
     bind_link=$(jq -r '.link // empty' <<<"$row")
     bind_path_is_system "$host" && continue
     if restore_mount_skipped bind "$host" || { [[ -n "$bind_link" ]] && restore_mount_skipped bind "$bind_link"; }; then
-      say "按预检时的选择不写入目录：${host}"
+      say "По выбору префлайта — не писать в каталог：${host}"
       continue
     fi
     if [[ ! -f "binds/$file" ]]; then
-      error_user "迁移包缺少挂载目录 ${host} 的备份文件" "请在旧服务器重新运行备份"
+      error_user "В пакете миграции нет каталогов mount ${host}  файл резервной копии " "заново создайте резервную копию на исходном сервере"
       FAILED_BINDS+=("$host")
       break
     fi
-    say "恢复挂载目录：${host}"
-    if ! run_with_activity "目录 ${host}" \
-      restore_data_with_diagnostics "绑定目录：$host" \
+    say "восстановление bind-каталога：${host}"
+    if ! run_with_activity "каталог ${host}" \
+      restore_data_with_diagnostics "привязанный каталог：$host" \
       restore_bind_exact "$host" "$PWD/binds/${file}" 1; then
-      fail_with_output "恢复挂载目录 ${host} 失败" "$(log_tail_text 20)"
+      fail_with_output "восстановление bind-каталога ${host} сбой" "$(log_tail_text 20)"
       FAILED_BINDS+=("$host")
       break
     fi
     if ! restore_bind_link "$bind_link" "$host"; then
-      error_user "无法在原路径重建软链接：${bind_link} -> ${host}" \
-        "确认 ${bind_link} 在新服务器上没有被其他文件或目录占用"
+      error_user "Не удалось восстановить символьную ссылку по исходному пути：${bind_link} -> ${host}" \
+        "подтвердите ${bind_link} На новом сервере путь не занят другими файлами или каталогами"
       FAILED_BINDS+=("$bind_link")
       break
     fi
   done < <(jq -c '.binds[]' manifest.json)
 fi
 
-# 数据恢复失败时禁止继续启动容器，避免 Docker 自动创建空卷/空目录。
+# При сбое восстановления данных запрещено дальше запускать контейнеры，чтобы избежать Docker автоматически создать пустой том/пустой каталог。
 if ((${#FAILED_VOLUMES[@]} > 0 || ${#FAILED_BINDS[@]} > 0)); then
   print_failure_summary
   exit 1
 fi
 stage_end
 
-# 在 run_with_activity 中启动一个 Compose 项目：命令输出写入日志，屏幕只显示进度。
+#  в  run_with_activity запустить один в Compose проект：Вывод команды в лог，на экране только прогресс。
 compose_start_project() {
   local compose_dir="$1" name="$2" compose_impl="$3"
   local compose_log="${DM_LOG_FILE:-/dev/null}"
@@ -8420,15 +8976,15 @@ compose_start_project() {
     compose_prepare_networks "$name" "${COMPOSE_FILE_ARGS[@]}" >>"$compose_log" 2>&1 || exit 1
     declare -a source_state_records=() start_services=() pause_services=() project_ids=()
     mapfile -t source_state_records < <(compose_source_state_records "$name" || true)
-    say "Compose 项目 ${name}：读取到 ${#source_state_records[@]} 条源端服务状态"
+    say "Compose проект ${name}：прочитано до ${#source_state_records[@]} записей состояния служб на исходной стороне"
     if ((${#source_state_records[@]} == 0)); then
-      error_user "迁移包缺少 Compose 项目 ${name} 的服务状态记录" "请用最新版脚本在旧服务器重新运行备份"
+      error_user "в пакете миграции отсутствует Compose проект ${name} запись состояния службы" "создайте резервную копию свежей версией скрипта на исходном сервере"
       exit 1
     fi
     log_line "\$ compose up --no-start（${name}）"
     compose_run "${COMPOSE_FILE_ARGS[@]}" up --no-start >>"$compose_log" 2>&1 || exit 1
     compose_transplant_anonymous_volumes "$name" >>"$compose_log" 2>&1 || {
-      fail_reason "Compose 项目 ${name} 的匿名卷数据没能放进新容器" "执行 df -h 检查磁盘空间后重试"
+      fail_reason "Compose проект ${name} Данные anonymous volume не попали в новый контейнер" "выполнение df -h проверьте место на диске и повторите"
       exit 1
     }
     for state_record in "${source_state_records[@]}"; do
@@ -8461,12 +9017,12 @@ compose_start_project() {
   )
 }
 
-restore_stage 5 "启动服务"
+restore_stage 5 "запуск служб"
 
-# 先按迁移记录创建独立网络，再启动 Compose 项目：Compose 自动分配网段时
-# 会占用第一个空闲网段，可能正是独立网络在源端使用的网段。
-RESTORE_STAGE="创建网络"
-say "创建自定义网络"
+# Сначала создать независимую сеть по записям миграции，затем запустить Compose проект：Compose при автоназначении подсети
+# Будет занят первый свободный сетевой сегмент，Возможно, это подсеть независимой сети на источнике。
+RESTORE_STAGE="создание сети"
+say "создать пользовательскую сеть"
 declare -A COMPOSE_NETS=()
 while IFS= read -r n; do
   [[ -n "$n" ]] || continue
@@ -8482,7 +9038,7 @@ if jq -e '.networks|length>0' manifest.json >/dev/null 2>&1; then
     fi
     if ! create_network_from_record "$network_row"; then
       [[ -n "$(fail_reason_read || true)" ]] ||
-        fail_with_output "网络 ${n} 创建失败" "$(log_tail_text 10)" "检查是否与新服务器已有网络的网段冲突"
+        fail_with_output "сеть ${n} создание не удалось" "$(log_tail_text 10)" "Проверить конфликт подсети с уже существующими сетями на новом сервере"
       FAILED_NETWORKS+=("$n")
     fi
   done < <(jq -c '.networks[]' manifest.json)
@@ -8493,7 +9049,7 @@ if ((${#FAILED_NETWORKS[@]} > 0)); then
   exit 1
 fi
 
-RESTORE_STAGE="恢复 Compose 项目"
+RESTORE_STAGE="восстановление Compose проект"
 if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
   COMPOSE_RESTORE_ROOT="${RESTORE_TRANSACTION_DIR}/incoming_compose"
   mkdir -p "$COMPOSE_RESTORE_ROOT"
@@ -8501,15 +9057,15 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
     USE_WDIR=0
     name=$(jq -r '.name' <<<"$row")
     wdir=$(jq -r '.working_dir // ""' <<<"$row")
-    say "恢复 Compose 项目：${name}"
+    say "восстановление Compose проект：${name}"
     mkdir -p "${COMPOSE_RESTORE_ROOT}/${name}"
 
     if decision_listed skip_projects "$name"; then
-      say "按预检时的选择跳过 Compose 项目：${name}"
+      say "Пропустить согласно выбору в предпроверке Compose проект：${name}"
       continue
     fi
     if [[ -n "${SKIP_PROJECTS[$name]:-}" ]]; then
-      warn_user "Compose 项目 ${name} 已存在，按 RESTORE_EXISTING=skip 保持不变"
+      warn_user "Compose проект ${name} уже существует，по RESTORE_EXISTING=skip без изменений"
       continue
     fi
 
@@ -8518,7 +9074,7 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
     elif command -v docker-compose >/dev/null 2>&1; then
       compose_impl="legacy"
     else
-      error_user "新服务器没有安装 docker compose" "安装 docker-compose-plugin 后重试"
+      error_user "на новом сервере не установлено docker compose" "установка docker-compose-plugin затем повторите"
       FAILED_PROJECTS+=("$name")
       continue
     fi
@@ -8528,19 +9084,19 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
       cp -a "compose/${name}/." "${COMPOSE_RESTORE_ROOT}/${name}/"
     fi
 
-    # 在第一个目标端文件或服务被改动前先写入 WAL；回滚据此判断是否需要
-    # 删除本次 Compose 容器并从静默快照重建旧项目。
+    # Записать до того, как на целевой стороне изменят первый файл или службу WAL；Откат по этому признаку решает, нужен ли он
+    # удалить текущий Compose Контейнеры и из тихого снимка восстановить старый проект。
     printf '%s\n' "$name" >>"${RESTORE_TRANSACTION_DIR}/compose_replaced.list"
 
     if [[ -n "$wdir" ]]; then
-      say "还原 Compose 配置到原路径：$wdir"
+      say "восстановление Compose конфигурацию по исходному пути：$wdir"
       transaction_install_tree "compose/${name}" "$wdir"
-      # 如果 wdir 存在且 compose 文件已还原到 wdir，则从 wdir 执行 compose up
-      # 这确保 1Panel / 宝塔等使用相对路径 bind mount 的 compose 项目能正确解析路径
+      # если wdir существует и compose файл восстановлен в wdir，тогда из wdir выполнение compose up
+      # это гарантирует 1Panel / BT Panel и подобные используют относительные пути bind mount   compose Проект корректно разбирает пути
       USE_WDIR=1
     fi
 
-    # 恢复原本使用绝对路径的 env_file（普通相对路径已由递归复制保留）。
+    # Восстановление с исходными абсолютными путями env_file（Обычные относительные пути сохранены рекурсивным копированием）。
     if [[ -f "compose/${name}/.env_file_map.jsonl" ]]; then
       while IFS= read -r env_map; do
         env_source="$(jq -r '.source' <<<"$env_map")"
@@ -8550,8 +9106,8 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
       done <"compose/${name}/.env_file_map.jsonl"
     fi
 
-    # 构建多文件 -f 参数：从 manifest 的 config_files 提取 basename
-    # 如果没有 config_files，compose 会按默认文件名自动扫描
+    # собрать многофайловый -f параметр： из  manifest   config_files извлечь basename
+    # если нет config_files，compose Автоматически сканировать по именам файлов по умолчанию
     declare -a COMPOSE_FILE_ARGS=()
     if jq -e '.config_files|length>0' <<<"$row" >/dev/null 2>&1; then
       while IFS= read -r cf; do
@@ -8562,8 +9118,8 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
         fi
       done < <(jq -r '.config_files[]?' <<<"$row")
     fi
-    # 项目名必须显式指定：源端常用 -p、COMPOSE_PROJECT_NAME 或面板自定义项目名，
-    # 与所在目录名不同；不指定时 Compose 会按目录名建出另一个项目。
+    # Имя проекта нужно указать явно：на источнике обычно -p、COMPOSE_PROJECT_NAME Или пользовательское имя проекта в панели，
+    # Отличается от имени каталога；если не указано Compose По имени каталога создастся другой проект。
     COMPOSE_FILE_ARGS=(-p "$name" "${COMPOSE_FILE_ARGS[@]+"${COMPOSE_FILE_ARGS[@]}"}")
 
     if [[ "$USE_WDIR" == "1" ]]; then
@@ -8572,13 +9128,13 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
       compose_dir="${COMPOSE_RESTORE_ROOT}/${name}"
     fi
     compose_rc=0
-    DM_PROGRESS_HINT="正在等待服务启动与健康检查" \
-      run_with_activity "Compose 项目 ${name}" \
+    DM_PROGRESS_HINT="Ожидание запуска служб и healthcheck" \
+      run_with_activity "Compose проект ${name}" \
       compose_start_project "$compose_dir" "$name" "$compose_impl" || compose_rc=$?
 
     if ((compose_rc != 0)); then
-      fail_with_output "Compose 项目 ${name} 启动失败" "$(log_tail_text 30)" \
-        "执行 docker compose -p ${name} logs 查看服务日志"
+      fail_with_output "Compose проект ${name} сбой запуска" "$(log_tail_text 30)" \
+        "выполнение docker compose -p ${name} logs смотрите журнал службы"
       FAILED_PROJECTS+=("$name")
       print_failure_summary
       exit 1
@@ -8586,8 +9142,8 @@ if jq -e '.projects|length>0' manifest.json >/dev/null 2>&1; then
   done < <(jq -c '.projects[]' manifest.json)
 fi
 
-# --network/--pid/--ipc container:X 要求 X 先存在。按依赖排序独立容器的恢复
-# 顺序；被依附者若是 Compose 容器，已在 [D] 启动，不构成阻塞。循环依赖时按原顺序。
+# --network/--pid/--ipc container:X требование X сначала должно существовать。Восстановление независимых контейнеров по зависимостям
+# порядок；если зависимый Compose контейнер，уже в [D] запуск，не является блокировкой。При циклических зависимостях — в исходном порядке。
 restore_runs_in_dependency_order() {
   local run name f id cname mode ref dep blocked progressed
   local -a pending=() next=()
@@ -8636,24 +9192,24 @@ restore_runs_in_dependency_order() {
   done
 }
 
-RESTORE_STAGE="启动容器"
+RESTORE_STAGE="запуск контейнера"
 if jq -e '.runs|length>0' manifest.json >/dev/null 2>&1; then
   while IFS= read -r r; do
     [[ -n "$r" ]] || continue
     cname_from_script="${r#runs/}"
     cname_from_script="${cname_from_script%.sh}"
     if decision_listed skip_containers "$cname_from_script"; then
-      say "按预检时的选择保留已有容器：${cname_from_script}"
+      say "По выбору префлайта — сохранить существующие контейнеры：${cname_from_script}"
       continue
     fi
     if [[ -n "${SKIP_CONTAINERS[$cname_from_script]:-}" ]]; then
-      warn_user "容器 ${cname_from_script} 已存在，按 RESTORE_EXISTING=skip 保持不变"
+      warn_user "контейнер ${cname_from_script} уже существует，по RESTORE_EXISTING=skip без изменений"
       continue
     fi
-    say "恢复容器：${cname_from_script}"
+    say "восстановить контейнеры：${cname_from_script}"
     if ! RESTORE_TRANSACTION_DIR="$RESTORE_TRANSACTION_DIR" bash "$r"; then
       [[ -n "$(fail_reason_read || true)" ]] ||
-        error_user "容器 ${cname_from_script} 恢复失败" "查看下方日志中的最后几行了解详情"
+        error_user "контейнер ${cname_from_script} восстановление не удалось" "Подробности — в последних строках лога ниже"
       FAILED_CONTAINERS+=("$cname_from_script")
       print_failure_summary
       exit 1
@@ -8667,13 +9223,13 @@ if restore_has_failures; then
 fi
 
 transaction_commit
-stage_end "$(jq -r '"\(.runs | length) 个容器 · \(.projects | length) 个 Compose 项目"' manifest.json)"
+stage_end "$(jq -r '"\(.runs | length)  контейнеров · \(.projects | length)   Compose проект"' manifest.json)"
 REST_SH
   chmod +x "$out"
 }
 
 #####################################
-# 恢复模式
+# режим восстановления
 #####################################
 RESTORE_CLIENT_SESSION_BASE=""
 RESTORE_CLIENT_SESSION_DIR=""
@@ -8696,7 +9252,7 @@ restore_client_remove_session() {
   local base="${RESTORE_CLIENT_SESSION_BASE:-}"
   local session="${RESTORE_CLIENT_SESSION_DIR:-}"
   if ! restore_client_session_path_is_safe "$base" "$session"; then
-    log_line "拒绝清理不安全的恢复临时目录：${session:-<空>}"
+    log_line "Отклонять небезопасный временный каталог восстановления：${session:-<пусто>}"
     return 1
   fi
   [[ -e "$session" || -L "$session" ]] || return 0
@@ -8706,8 +9262,8 @@ restore_client_remove_session() {
 restore_client_exit_handler() {
   local rc="${1:-$?}"
   trap - EXIT
-  # 首次中断已确定退出结果；清理期间忽略后续信号，避免连续按 Ctrl+C
-  # 又把 rm 打断，反而留下正在清理的半成品。
+  # Первое прерывание уже зафиксировало исход；Во время очистки игнорировать последующие сигналы，избегать повторных нажатий Ctrl+C
+  # снова rm прервать，Иначе останутся недоочищенные полуфабрикаты。
   trap '' INT TERM HUP
   set +e
   case "${RESTORE_CLIENT_PHASE:-idle}" in
@@ -8715,30 +9271,30 @@ restore_client_exit_handler() {
       if restore_client_remove_session; then
         if ((rc != 0)); then
           case "$rc" in
-            129 | 130 | 143) printf '已清理中断产生的下载与临时文件。\n' >&2 ;;
-            *) printf '已清理未完成的下载与临时文件。\n' >&2 ;;
+            129 | 130 | 143) printf 'очищены файлы незавершённого скачивания и временные каталоги。\n' >&2 ;;
+            *) printf 'Очищены незавершённые загрузки и временные файлы。\n' >&2 ;;
           esac
         fi
       else
-        printf '自动清理失败，请检查：%s\n' "${RESTORE_CLIENT_SESSION_DIR:-未知目录}" >&2
+        printf 'автоочистка не удалась，проверьте：%s\n' "${RESTORE_CLIENT_SESSION_DIR:-неизвестный каталог}" >&2
       fi
       ;;
   esac
   if ((rc != 0)); then
     stage_fail
-    [[ -z "${DM_LOG_FILE:-}" ]] || printf '日志：%s（反馈问题时请附上这个文件）\n' "$DM_LOG_FILE" >&2
+    [[ -z "${DM_LOG_FILE:-}" ]] || printf 'журнал：%s（при обращении в поддержку приложите этот файл）\n' "$DM_LOG_FILE" >&2
   else
     log_finish 1
   fi
   RESTORE_CLIENT_PHASE="finished"
-  # 清理失败不能覆盖原始信号或错误退出码；诊断信息已在上面明确给出。
+  # Ошибка очистки не должна перекрывать исходный сигнал или код выхода；Диагностика уже явно указана выше。
   exit "$rc"
 }
 
 restore_client_arm_session_cleanup() {
   local base="$1" session="$2"
   if ! restore_client_session_path_is_safe "$base" "$session"; then
-    error_user "恢复工作目录不安全：$session" "设置 RESTORE_BASE 指向一个普通目录后重试"
+    error_user "Рабочий каталог восстановления небезопасен：$session" "настройка RESTORE_BASE Укажите обычный каталог и повторите"
     return 1
   fi
   RESTORE_CLIENT_SESSION_BASE="$base"
@@ -8752,8 +9308,8 @@ restore_client_arm_session_cleanup() {
 
 restore_client_begin_restore() {
   RESTORE_CLIENT_PHASE="restoring"
-  # 包内 restore.sh 有自己的信号回滚处理。外层继续保留 EXIT handler，
-  # 但恢复阶段只保留诊断目录，不能抢先退出或删除回滚资料。
+  # внутри пакета restore.sh Собственная обработка отката по сигналу。внешний уровень сохраняется EXIT handler，
+  # Но на этапе restore оставить только каталог диагностики，Нельзя досрочно выйти или удалить материалы отката。
   trap - INT TERM HUP
 }
 
@@ -8779,10 +9335,10 @@ restore_client_finish_session() {
 restore_prompt_url() {
   local restore_url="${1:-}"
   if [[ -z "$restore_url" ]]; then
-    read -rp "请输入旧服务器的一键包下载链接： " restore_url
+    read -rp "Введите ссылку на one-click пакет со старого сервера： " restore_url
   fi
   if ! [[ "$restore_url" =~ ^https?://[^[:space:]]+\.tar\.gz\.enc($|[?#]) ]]; then
-    error_user "链接格式不正确" "请完整复制旧服务器输出的 http(s)://….tar.gz.enc#… 链接"
+    error_user "неверный формат ссылки" "Скопируйте целиком вывод старого сервера http(s)://….tar.gz.enc#… ссылка"
     exit 1
   fi
   echo "$restore_url"
@@ -8809,7 +9365,7 @@ restore_ensure_deps() {
     pkg="${pair##* }"
     command -v "$bin" >/dev/null 2>&1 && continue
     if [[ "$PKGMGR" == "none" ]]; then
-      error_user "缺少命令 ${bin}，且没有可用的包管理器" "请手动安装 ${bin} 后重试"
+      error_user "нет команды ${bin}，и нет доступного менеджера пакетов" "установите вручную ${bin} затем повторите"
       exit 1
     fi
     if [[ "$bin" == "docker" ]]; then
@@ -8825,7 +9381,7 @@ restore_ensure_deps() {
         esac
       fi
       command -v docker >/dev/null 2>&1 || {
-        error_user "Docker 自动安装失败" "请按 https://docs.docker.com/engine/install/ 手动安装后重试"
+        error_user "Docker автоустановка не удалась" "следуйте https://docs.docker.com/engine/install/ установите вручную и повторите"
         exit 1
       }
     else
@@ -8835,8 +9391,8 @@ restore_ensure_deps() {
   ensure_docker_running
 }
 
-# 下载迁移包：响应头写入 header_file，供进度显示读取总大小；curl 的报错
-# 写入日志，失败时据此给出原因。
+# скачивание пакета миграции：запись заголовков ответа header_file，Для отображения прогресса — чтение общего размера；curl сообщение об ошибке
+# запись в журнал，При сбое — указать причину по этому。
 restore_download() {
   local url="$1" output="$2" header_file="$3"
   curl -fL --globoff -sS --retry 5 --retry-delay 10 --retry-max-time 300 \
@@ -8844,15 +9400,15 @@ restore_download() {
     2>>"${DM_LOG_FILE:-/dev/null}"
 }
 
-# 解压迁移包，同时统计已读取的压缩数据量用于显示进度。
+# распаковать пакет миграции，Параллельно считать объём прочитанных сжатых данных для отображения прогресса。
 restore_extract() {
   local archive="$1" outdir="$2" count_file="$3"
   progress_meter "$count_file" <"$archive" | tar -xzf - -C "$outdir"
 }
 
-# 先试连一次旧服务器：连不上时立即说清楚原因，而不是让下载重试好几分钟后
-# 才报错。只要旧服务器有任何 HTTP 响应（包括旧版本没有迁移计划时的 404）
-# 就算连通；其他少见的错误交给后面的下载步骤处理。
+# Сначала одна пробная связь со старым сервером：При недоступности сразу объяснить причину，А не ждать несколько минут повторов загрузки
+# ошибка только при。Достаточно любой проблемы на старом сервере HTTP ответ（Включая случай без плана миграции в старой версии 404）
+# даже при наличии связи；Редкие прочие ошибки отдаются следующему шагу загрузки。
 restore_probe_source() {
   local url="$1" rc=0 host port
   host="${url#*://}"
@@ -8870,47 +9426,47 @@ restore_probe_source() {
     2>>"${DM_LOG_FILE:-/dev/null}" || rc=$?
   case "$rc" in
     6)
-      error_user "找不到旧服务器 ${host}" "检查链接是否完整复制，以及新服务器能否正常解析域名"
+      error_user "исходный сервер не найден ${host}" "Проверить, скопирована ли ссылка полностью，И может ли новый сервер нормально резолвить DNS"
       return 1
       ;;
     7)
-      error_user "旧服务器 ${host} 的端口 ${port} 拒绝连接" \
-        "确认旧服务器上的脚本还在运行（没有按回车结束）；如果还在运行，请在旧服务器放行这个端口：ufw allow ${port}/tcp，或 firewall-cmd --add-port=${port}/tcp"
+      error_user "исходный сервер ${host}  порт  ${port} соединение отклонено" \
+        "Убедиться, что скрипт на старом сервере ещё работает（не завершено нажатием Enter）；если ещё работает，На старом сервере откройте этот порт：ufw allow ${port}/tcp， или  firewall-cmd --add-port=${port}/tcp"
       return 1
       ;;
     28)
-      error_user "连接旧服务器 ${host} 的端口 ${port} 超时" \
-        "通常是端口没有放行：请在云厂商控制台的安全组（防火墙）里放行 TCP ${port}，并在旧服务器执行 ufw allow ${port}/tcp，或 firewall-cmd --add-port=${port}/tcp"
+      error_user "подключение к исходному серверу ${host}  порт  ${port} таймаут" \
+        "Обычно порт не открыт：В security group в консоли облачного провайдера（firewall）разрешить в TCP ${port}，И выполнить на старом сервере ufw allow ${port}/tcp， или  firewall-cmd --add-port=${port}/tcp"
       return 1
       ;;
   esac
   return 0
 }
 
-# 迁移前预检：从同一个链接推算迁移计划的地址，下载、验证后检查新服务器。
-# 旧版源端没有迁移计划时静默跳过。返回 1 表示发现了无法继续的问题。
+# префлайт миграции：Адрес плана миграции вычисляется из той же ссылки，скачивание、После проверки — контроль нового сервера。
+# Если на старом источнике нет плана миграции — тихо пропустить。вернуться 1 Обнаружена проблема, из‑за которой нельзя продолжить。
 restore_preflight() {
   local download_url="$1" encryption_key="$2" mac_key="$3" iv="$4" decisions="$5"
   local plan_url work rc=0 summary
   plan_url="$(plan_url_from_bundle_url "$download_url")" || return 0
   work="$(mktemp -d "${TMPDIR:-/tmp}/docker-migrate-plan.XXXXXX")" || return 0
-  log_line "迁移计划地址：${plan_url}"
+  log_line "адрес плана миграции：${plan_url}"
   if ! curl -fsS --globoff --max-time 30 --retry 2 -o "${work}/plan.enc" --url "$plan_url" \
     2>>"${DM_LOG_FILE:-/dev/null}"; then
-    log_line "没有获取到迁移计划（旧服务器可能是旧版本），跳过迁移前预检"
+    log_line "План миграции не получен（Старый сервер может быть на старой версии），пропустить префлайт миграции"
     rm -rf "$work"
-    stage_end "旧服务器没有提供迁移计划，已跳过"
+    stage_end "Старый сервер не предоставил план миграции，пропущено"
     return 0
   fi
   plan_decrypt "${work}/plan.enc" "${work}/plan.json" "$encryption_key" "$mac_key" "$iv" || rc=$?
   if ((rc != 0)); then
     rm -rf "$work"
     if ((rc == 2)); then
-      error_user "迁移计划的签名校验失败，链接可能没有复制完整" "请重新完整复制旧服务器输出的链接"
+      error_user "Ошибка проверки подписи плана миграции，Ссылка могла быть скопирована не полностью" "Скопируйте ссылку со старого сервера целиком заново"
       return 1
     fi
-    log_line "迁移计划无法解析，跳过迁移前预检"
-    stage_end "已跳过"
+    log_line "План миграции не разобрать，пропустить префлайт миграции"
+    stage_end "пропущено"
     return 0
   fi
   if ! preflight_run "${work}/plan.json" "$decisions" "$RESTORE_BASE_DIR"; then
@@ -8918,16 +9474,67 @@ restore_preflight() {
     return 1
   fi
   RESTORE_BASE_DIR="$(jq -r --arg d "$RESTORE_BASE_DIR" '.restore_base // $d' "$decisions")"
-  summary="${PREFLIGHT_CONTAINERS:-0} 个容器 · 需要约 $(human "${PREFLIGHT_NEED_BYTES:-0}")"
+  summary="${PREFLIGHT_CONTAINERS:-0}  контейнеров · требуется примерно $(human "${PREFLIGHT_NEED_BYTES:-0}")"
   if [[ "$(jq '[.port_map, .skip_projects, .skip_containers, .auto_ip, .auto_subnet, .reuse_network, .keep_volumes] |
     map(length? // 0) | add' "$decisions" 2>/dev/null || echo 0)" != "0" ]]; then
-    summary+=" · 已按你的选择调整"
+    summary+=" · Скорректировано по вашему выбору"
   fi
   rm -rf "$work"
   stage_end "$summary"
 }
 
-# 恢复工作目录建立之前的退出：失败时告诉用户日志位置，成功时删除日志。
+
+restore_preflight_local_plan() {
+  local plan_path="$1" encryption_key="$2" mac_key="$3" iv="$4" decisions="$5"
+  local work rc=0 summary
+  [[ -n "$plan_path" && -f "$plan_path" ]] || {
+    stage_end "локальный план отсутствует，префлайт пропущен"
+    return 0
+  }
+  work="$(mktemp -d "${TMPDIR:-/tmp}/docker-migrate-plan.XXXXXX")" || return 0
+  cp -f "$plan_path" "${work}/plan.enc" || {
+    rm -rf "$work"
+    stage_end "Не удалось прочитать локальный план，префлайт пропущен"
+    return 0
+  }
+  plan_decrypt "${work}/plan.enc" "${work}/plan.json" "$encryption_key" "$mac_key" "$iv" || rc=$?
+  if ((rc != 0)); then
+    rm -rf "$work"
+    if ((rc == 2)); then
+      error_user "Подпись плана миграции не совпадает" "соседний .meta/.plan Возможно повреждён или подменён"
+      return 1
+    fi
+    stage_end "план нельзя разобрать，префлайт пропущен"
+    return 0
+  fi
+  if ! preflight_run "${work}/plan.json" "$decisions" "$RESTORE_BASE_DIR"; then
+    rm -rf "$work"
+    return 1
+  fi
+  RESTORE_BASE_DIR="$(jq -r --arg d "$RESTORE_BASE_DIR" '.restore_base // $d' "$decisions")"
+  summary="${PREFLIGHT_CONTAINERS:-0}  контейнеров · ≈ $(human "${PREFLIGHT_NEED_BYTES:-0}")"
+  rm -rf "$work"
+  stage_end "$summary"
+}
+
+restore_offline_main() {
+  local input="${1:-}"
+  if [[ -z "$input" ]]; then
+    read -rp "введите архив（.tar.gz.enc） или  .meta путь к файлу: " input || true
+  fi
+  [[ -n "$input" ]] || {
+    error_user "путь к архиву не указан"
+    exit 1
+  }
+  if ! dm_load_package_meta "$input"; then
+    error_user "Не удалось загрузить пакет или метаданные" \
+      "нужно .enc Файл и соседние с ключами .meta（генерировать при резервном копировании）"
+    exit 1
+  fi
+  restore_main "$(dm_synthetic_file_url "$DM_PKG_ARCHIVE" "$DM_PKG_FRAGMENT")"
+}
+
+# Выход до создания рабочего каталога восстановления：При сбое сообщить, где лог，при успехе удалить журнал。
 restore_early_exit() {
   local rc="$1"
   trap - EXIT
@@ -8935,7 +9542,7 @@ restore_early_exit() {
     log_finish 1
   else
     stage_fail
-    [[ -z "${DM_LOG_FILE:-}" ]] || printf '日志：%s（反馈问题时请附上这个文件）\n' "$DM_LOG_FILE" >&2
+    [[ -z "${DM_LOG_FILE:-}" ]] || printf 'журнал：%s（при обращении в поддержку приложите этот файл）\n' "$DM_LOG_FILE" >&2
   fi
   exit "$rc"
 }
@@ -8943,48 +9550,65 @@ restore_early_exit() {
 restore_main() {
   local URL DOWNLOAD_URL EXPECTED_SHA256 ENCRYPTION_SCHEME ENCRYPTION_SECRET
   local ENCRYPTION_IV ENCRYPTION_MAC ENCRYPTION_KEY MAC_KEY tgz_bytes free_bytes
-  local restore_started=$SECONDS decisions
-  URL="$(restore_prompt_url "${1:-}")"
+  local restore_started=$SECONDS decisions OFFLINE_MODE=0 LOCAL_ARCHIVE="" LOCAL_PLAN=""
+  if [[ "${1:-}" == file://* ]]; then
+    URL="$1"
+    OFFLINE_MODE=1
+    LOCAL_ARCHIVE="$(bundle_download_url "$URL")"
+    LOCAL_ARCHIVE="${LOCAL_ARCHIVE#file://}"
+    LOCAL_PLAN="$(dm_plan_path_for_archive "$LOCAL_ARCHIVE" 2>/dev/null || true)"
+    [[ -f "$LOCAL_PLAN" ]] || LOCAL_PLAN=""
+  else
+    URL="$(restore_prompt_url "${1:-}")"
+  fi
   log_init restore
   trap 'restore_early_exit $?' EXIT
-  stage_begin 1 9 "检查环境"
+  stage_begin 1 9 "проверка окружения"
   DOWNLOAD_URL="$(bundle_download_url "$URL")"
   EXPECTED_SHA256="$(bundle_expected_sha256 "$URL")"
   ENCRYPTION_SCHEME="$(bundle_encryption_scheme "$URL")"
   ENCRYPTION_SECRET="$(bundle_encryption_secret "$URL")"
   ENCRYPTION_IV="$(bundle_encryption_iv "$URL")"
   ENCRYPTION_MAC="$(bundle_encryption_mac "$URL")"
-  # 只接受本工具生成的加密链接：来源摘要、加密参数和 HMAC 必须齐全。
-  # 迁移包只在源端脚本运行期间提供下载，不需要兼容早期的明文或无摘要链接。
+  # Принимаются только зашифрованные ссылки этого инструмента：сводка по источнику、параметры шифрования и HMAC должно быть полным。
+  # Пакет миграции доступен для загрузки только пока работает скрипт на источнике，Не поддерживать ранние ссылки без шифрования и без digest。
   if [[ "$ENCRYPTION_SCHEME" != "$BUNDLE_ENCRYPTION_SCHEME" ]] ||
     ! valid_sha256 "$EXPECTED_SHA256" ||
     ! valid_hex_length "$ENCRYPTION_SECRET" 128 ||
     ! valid_hex_length "$ENCRYPTION_IV" 32 ||
     ! valid_hex_length "$ENCRYPTION_MAC" 64; then
-    error_user "链接不完整，缺少解密和校验需要的部分" \
-      "请完整复制旧服务器输出的链接；如果旧服务器运行的是旧版脚本，请用最新版重新生成"
+    error_user "ссылка неполная，Не хватает частей для расшифровки и проверки" \
+      "Скопируйте ссылку со старого сервера целиком；Если на старом сервере старая версия скрипта，Пересоздайте в актуальной версии"
     exit 1
   fi
   restore_ensure_deps
   stage_end "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
 
-  stage_begin 2 9 "迁移前预检"
+  stage_begin 2 9 "префлайт миграции"
   RESTORE_BASE_DIR="${RESTORE_BASE:-$HOME/docker_migrate_restore}"
   decisions="$(mktemp "${TMPDIR:-/tmp}/docker-migrate-decisions.XXXXXX")"
   printf '{}\n' >"$decisions"
-  if ! restore_probe_source "$DOWNLOAD_URL"; then
-    rm -f "$decisions"
-    exit 1
+  if ((OFFLINE_MODE == 0)); then
+    if ! restore_probe_source "$DOWNLOAD_URL"; then
+      rm -f "$decisions"
+      exit 1
+    fi
   fi
   if [[ "${RESTORE_SKIP_PREFLIGHT:-0}" == "1" ]]; then
-    stage_end "已按 RESTORE_SKIP_PREFLIGHT=1 跳过"
+    stage_end "согласно RESTORE_SKIP_PREFLIGHT=1 пропустить"
+  elif ((OFFLINE_MODE == 1)); then
+    if ! restore_preflight_local_plan "$LOCAL_PLAN" "$(bundle_secret_encryption_key "$ENCRYPTION_SECRET")" \
+      "$(bundle_secret_mac_key "$ENCRYPTION_SECRET")" "$ENCRYPTION_IV" "$decisions"; then
+      rm -f "$decisions"
+      exit 1
+    fi
   elif ! restore_preflight "$DOWNLOAD_URL" "$(bundle_secret_encryption_key "$ENCRYPTION_SECRET")" \
     "$(bundle_secret_mac_key "$ENCRYPTION_SECRET")" "$ENCRYPTION_IV" "$decisions"; then
     rm -f "$decisions"
     exit 1
   fi
   if [[ "${RESTORE_CHECK_ONLY:-0}" == "1" ]]; then
-    printf '\n预检通过，没有下载或修改任何内容。去掉 --check 重新运行即可开始迁移。\n'
+    printf '\nпредпроверка пройдена，Ничего не загружено и не изменено。убрать --check Повторный запуск — и миграция начнётся。\n'
     print_decision_summary "$decisions"
     rm -f "$decisions"
     exit 0
@@ -8993,12 +9617,12 @@ restore_main() {
   local BASE="$RESTORE_BASE_DIR"
   mkdir -p "$BASE"
   BASE="$(cd "$BASE" && pwd -P)" || {
-    error_user "无法访问恢复目录：$BASE" "设置 RESTORE_BASE 指向一个可写的目录后重试"
+    error_user "Нет доступа к каталогу восстановления：$BASE" "настройка RESTORE_BASE Укажите на доступный для записи каталог и повторите"
     exit 1
   }
   local SESSION_DIR
   SESSION_DIR="$(mktemp -d "${BASE}/restore.XXXXXX")" || {
-    error_user "无法创建恢复工作目录：$BASE" "执行 df -h 检查磁盘空间，或设置 RESTORE_BASE 指向其他目录"
+    error_user "Не удалось создать рабочий каталог восстановления：$BASE" "выполнение df -h проверка места на диске，или задайте RESTORE_BASE указывает на другой каталог"
     exit 1
   }
   if ! restore_client_arm_session_cleanup "$BASE" "$SESSION_DIR"; then
@@ -9018,61 +9642,74 @@ restore_main() {
   local HEADER_FILE="${SESSION_DIR}/download.headers"
   local OUTDIR="${SESSION_DIR}/unpacked"
 
-  stage_begin 3 9 "下载迁移包"
-  log_line "下载地址：${DOWNLOAD_URL}"
-  if ! DM_PROGRESS_HINT="长时间没有进展时，请检查旧服务器的防火墙和云厂商安全组" \
-    run_with_progress "下载" "$DOWNLOAD_PARTIAL" "header:${HEADER_FILE}" \
-    restore_download "$DOWNLOAD_URL" "$DOWNLOAD_PARTIAL" "$HEADER_FILE"; then
-    fail_with_output "下载迁移包失败" "$(log_tail_text 10)" \
-      "确认旧服务器上的脚本仍在运行，并检查防火墙和安全组是否放行了下载端口"
-    exit 1
+  stage_begin 3 9 "скачивание пакета миграции"
+  if ((OFFLINE_MODE == 1)); then
+    log_line "офлайн-архив：${LOCAL_ARCHIVE}"
+    if [[ ! -f "$LOCAL_ARCHIVE" ]]; then
+      error_user "локальный архив не найден：$LOCAL_ARCHIVE"
+      exit 1
+    fi
+    if ! cp -f "$LOCAL_ARCHIVE" "$DOWNLOAD_FILE"; then
+      error_user "Не удалось скопировать локальный пакет миграции" "выполнение df -h проверьте место на диске и повторите"
+      exit 1
+    fi
+    stage_end "$(human "$(progress_file_size "$DOWNLOAD_FILE")")"
+  else
+    log_line "адрес скачивания：${DOWNLOAD_URL}"
+    if ! DM_PROGRESS_HINT="При длительном отсутствии прогресса，Проверьте firewall старого сервера и security group облачного провайдера" \
+      run_with_progress "скачивание" "$DOWNLOAD_PARTIAL" "header:${HEADER_FILE}" \
+      restore_download "$DOWNLOAD_URL" "$DOWNLOAD_PARTIAL" "$HEADER_FILE"; then
+      fail_with_output "не удалось скачать пакет миграции" "$(log_tail_text 10)" \
+        "Убедиться, что скрипт на старом сервере всё ещё работает，И проверить, открыт ли в firewall и security group порт загрузки"
+      exit 1
+    fi
+    if ! mv "$DOWNLOAD_PARTIAL" "$DOWNLOAD_FILE"; then
+      error_user "Не удалось сохранить скачанный пакет миграции" "выполнение df -h проверьте место на диске и повторите"
+      exit 1
+    fi
+    stage_end "$(human "$(progress_file_size "$DOWNLOAD_FILE")")"
   fi
-  if ! mv "$DOWNLOAD_PARTIAL" "$DOWNLOAD_FILE"; then
-    error_user "无法保存下载的迁移包" "执行 df -h 检查磁盘空间后重试"
-    exit 1
-  fi
-  stage_end "$(human "$(progress_file_size "$DOWNLOAD_FILE")")"
 
-  stage_begin 4 9 "校验并解密"
+  stage_begin 4 9 "проверка и расшифровка"
   ENCRYPTION_KEY="$(bundle_secret_encryption_key "$ENCRYPTION_SECRET")"
   MAC_KEY="$(bundle_secret_mac_key "$ENCRYPTION_SECRET")"
-  if ! run_with_activity "校验摘要与签名" verify_bundle_digests \
+  if ! run_with_activity "проверка дайджеста и подписи" verify_bundle_digests \
     "$ENCRYPTED_BUNDLE" "$MAC_KEY" "$ENCRYPTION_IV" \
     "$EXPECTED_SHA256" "$ENCRYPTION_MAC"; then
-    error_user "迁移包摘要或签名校验失败，文件可能被篡改或链接不完整" \
-      "确认链接完整复制后重新恢复；仍失败时请在旧服务器重新运行备份"
+    error_user "Ошибка проверки digest или подписи пакета миграции，Файл мог быть изменён или ссылка неполная" \
+      "После полного копирования ссылки — восстановить снова；Если снова неудача — перезапустите резервное копирование на старом сервере"
     exit 1
   fi
-  if ! ensure_free_space "$SESSION_DIR" "$(progress_file_size "$ENCRYPTED_BUNDLE")" "解密迁移包"; then
+  if ! ensure_free_space "$SESSION_DIR" "$(progress_file_size "$ENCRYPTED_BUNDLE")" "расшифровать пакет миграции"; then
     exit 1
   fi
-  if ! run_with_progress "解密" "${TGZ}.partial.$$" \
+  if ! run_with_progress "расшифровка" "${TGZ}.partial.$$" \
     "$(progress_file_size "$ENCRYPTED_BUNDLE")" bundle_decrypt_file \
     "$ENCRYPTED_BUNDLE" "$TGZ" "$ENCRYPTION_KEY" "$ENCRYPTION_IV"; then
     rm -f "$TGZ"
-    fail_with_output "解密迁移包失败" "$(log_tail_text 10)" "执行 df -h 检查磁盘空间后重试"
+    fail_with_output "не удалось расшифровать пакет миграции" "$(log_tail_text 10)" "выполнение df -h проверьте место на диске и повторите"
     exit 1
   fi
   ENCRYPTION_SECRET=""
   ENCRYPTION_KEY=""
   MAC_KEY=""
-  # 密文已通过认证并解密，后续只用明文包；尽早释放一份完整包的空间。
+  # Шифротекст проверен и расшифрован，далее используется только открытый пакет；Как можно раньше освободить место полного пакета。
   [[ "${RESTORE_KEEP:-0}" == "1" ]] || rm -f "$ENCRYPTED_BUNDLE"
-  if ! run_with_activity "检查归档结构" archive_layout_is_safe "$TGZ"; then
-    error_user "迁移包结构不安全或已损坏，拒绝解压" "请在旧服务器重新运行备份"
+  if ! run_with_activity "проверить структуру архива" archive_layout_is_safe "$TGZ"; then
+    error_user "Структура пакета миграции небезопасна или повреждена，отказ от распаковки" "заново создайте резервную копию на исходном сервере"
     exit 1
   fi
   mkdir -p "$OUTDIR"
-  # 解压后体积未知；镜像归档通常压缩率不高，按 1.5 倍估算仅作提醒。
+  # размер после распаковки неизвестен；Образы в архиве обычно слабо сжимаются，по 1.5 завышенная оценка лишь для напоминания。
   tgz_bytes="$(progress_file_size "$TGZ")"
   free_bytes="$(free_disk_bytes "$SESSION_DIR")"
   if [[ "$free_bytes" =~ ^[0-9]+$ ]] && ((free_bytes < tgz_bytes * 3 / 2)); then
-    warn_user "磁盘剩余空间可能不足以解压迁移包（约需 $(human "$((tgz_bytes * 3 / 2))")）"
+    warn_user "Свободного места на диске может не хватить для распаковки пакета миграции（требуется около $(human "$((tgz_bytes * 3 / 2))")）"
   fi
-  if ! run_with_progress "解压" "count:${TGZ}.count" "$tgz_bytes" \
+  if ! run_with_progress "распаковка" "count:${TGZ}.count" "$tgz_bytes" \
     restore_extract "$TGZ" "$OUTDIR" "${TGZ}.count"; then
     rm -f "${TGZ}.count"
-    fail_with_output "解压迁移包失败" "$(log_tail_text 10)" "执行 df -h 检查磁盘空间后重试"
+    fail_with_output "не удалось распаковать пакет миграции" "$(log_tail_text 10)" "выполнение df -h проверьте место на диске и повторите"
     exit 1
   fi
   rm -f "${TGZ}.count"
@@ -9081,21 +9718,21 @@ restore_main() {
   local BUNDLE_DIR
   BUNDLE_DIR="$(restore_find_bundle_dir "$OUTDIR" "$RID" || true)"
   if [[ -z "$BUNDLE_DIR" || ! -f "${BUNDLE_DIR}/restore.sh" ]]; then
-    error_user "迁移包内容不完整：找不到 restore.sh" "请在旧服务器重新运行备份"
+    error_user "Содержимое пакета миграции неполное：не найдено restore.sh" "заново создайте резервную копию на исходном сервере"
     exit 1
   fi
-  if ! run_with_activity "校验每个文件" \
+  if ! run_with_activity "проверка каждого файла" \
     verify_bundle_checksums "$BUNDLE_DIR"; then
-    error_user "迁移包文件校验失败，拒绝恢复" "请在旧服务器重新运行备份"
+    error_user "проверка файлов пакета не прошла，отклонить восстановление" "заново создайте резервную копию на исходном сервере"
     exit 1
   fi
   if ! bundle_manifest_is_safe "$BUNDLE_DIR"; then
-    error_user "迁移包里的清单文件有问题（格式不对或包含不安全的路径），已拒绝恢复" "请用最新版脚本在旧服务器重新运行备份"
+    error_user "манифест в пакете повреждён（неверный формат или небезопасные пути），восстановление отклонено" "создайте резервную копию свежей версией скрипта на исходном сервере"
     exit 1
   fi
   stage_end "$(human "$tgz_bytes")"
 
-  # 使用当前脚本内置的修复版 restore.sh 覆盖包内旧 restore.sh。
+  # Использовать встроенную в текущий скрипт исправленную версию restore.sh перезаписать старое в пакете restore.sh。
   write_bundle_restore_script "${BUNDLE_DIR}/restore.sh"
 
   local rc result_file="${SESSION_DIR}/restore-result.json" result_status result_stage rollback_dir
@@ -9113,11 +9750,11 @@ restore_main() {
   set -e
 
   result_status=""
-  result_stage="执行恢复脚本"
+  result_stage="запуск скрипта восстановления"
   rollback_dir=""
   if [[ -s "$result_file" ]]; then
     result_status="$(jq -r '.status // empty' "$result_file" 2>/dev/null || true)"
-    result_stage="$(jq -r '.stage // "执行恢复脚本"' "$result_file" 2>/dev/null || true)"
+    result_stage="$(jq -r '.stage // "запуск скрипта восстановления"' "$result_file" 2>/dev/null || true)"
     rollback_dir="$(jq -r '.rollback_dir // empty' "$result_file" 2>/dev/null || true)"
   fi
   if [[ -z "$result_status" ]]; then
@@ -9145,34 +9782,34 @@ restore_main() {
   if [[ "$result_status" == "SUCCESS" ]]; then
     metrics="$(collect_restore_result_metrics "$BUNDLE_DIR")"
     IFS=$'\t' read -r total running paused stopped missing volumes binds <<<"$metrics"
-    container_line="容器：${total} 个（运行 ${running} / 暂停 ${paused} / 停止 ${stopped}"
-    ((missing == 0)) || container_line+=" / 缺失 ${missing}"
+    container_line="контейнер：${total}  （работа ${running} / пауза ${paused} / остановка ${stopped}"
+    ((missing == 0)) || container_line+=" / отсутствует ${missing}"
     container_line+="）"
-    data_line="数据：${volumes} 个 volume、${binds} 个 bind 目录"
+    data_line="данные：${volumes}   volume、${binds}   bind каталог"
     if [[ "${RESTORE_KEEP:-0}" == "1" ]]; then
-      cleanup_line="恢复文件已按 RESTORE_KEEP=1 保留：$SESSION_DIR"
+      cleanup_line="файлы восстановления по RESTORE_KEEP=1 сохранить：$SESSION_DIR"
     else
-      if run_with_activity "清理恢复临时文件" restore_client_remove_session; then
-        cleanup_line="下载文件与临时目录已删除"
+      if run_with_activity "очистка временных файлов восстановления" restore_client_remove_session; then
+        cleanup_line="скачанные файлы и временный каталог удалены"
         restore_client_finish_session
       else
-        cleanup_line="恢复成功，但部分下载文件或临时目录未能删除，请人工检查"
+        cleanup_line="восстановление успешно，Но часть загруженных файлов или временных каталогов не удалена，проверьте вручную"
         diagnostic_dir="$SESSION_DIR"
         restore_client_preserve_session
       fi
     fi
   else
     if [[ "${RESTORE_CLEAN_ALL:-0}" == "1" ]]; then
-      if run_with_activity "清理恢复临时文件" restore_client_remove_session; then
-        cleanup_line="已按 RESTORE_CLEAN_ALL=1 删除下载文件与临时目录"
+      if run_with_activity "очистка временных файлов восстановления" restore_client_remove_session; then
+        cleanup_line="согласно RESTORE_CLEAN_ALL=1 Удалить загруженные файлы и временные каталоги"
         restore_client_finish_session
       else
-        cleanup_line="RESTORE_CLEAN_ALL=1 清理未完成，请人工检查"
+        cleanup_line="RESTORE_CLEAN_ALL=1 очистка не завершена，проверьте вручную"
         diagnostic_dir="$SESSION_DIR"
         restore_client_preserve_session
       fi
     else
-      cleanup_line="恢复文件已保留，便于排查"
+      cleanup_line="файлы восстановления сохранены，для удобства диагностики"
       diagnostic_dir="$SESSION_DIR"
     fi
   fi
@@ -9189,8 +9826,8 @@ restore_main() {
   exit "$rc"
 }
 
-# --diagnose：收集排查问题所需的信息，生成一个可以直接附到 issue 里的文件。
-# 只读取信息，不改动任何容器或数据；写入前统一隐藏密钥与密码。
+# --diagnose：Сбор информации для диагностики，Сформировать то, что можно сразу приложить к issue файлы внутри。
+# читать только сведения，Не изменять контейнеры и данные；Перед записью скрыть ключи и пароли。
 
 diagnose_section() {
   printf '\n===== %s =====\n' "$1"
@@ -9201,30 +9838,30 @@ run_diagnose() {
   out="${PWD}/docker_migrate_diagnose-$(date +%Y%m%d-%H%M%S).txt"
   log_dir="${DOCKER_MIGRATE_LOG_DIR:-${HOME:-/tmp}/docker_migrate_logs}"
   restore_dir="${RESTORE_BASE:-${HOME:-/tmp}/docker_migrate_restore}"
-  printf '正在收集诊断信息……\n' >&2
+  printf 'Сбор диагностической информации……\n' >&2
   {
-    # 收集过程中个别命令失败（目录不存在、工具未安装）是正常的，不能中断整份报告。
+    # При сборе отдельные команды завершились с ошибкой（каталог не существует、утилита не установлена）это нормально，Нельзя прерывать весь отчёт。
     set +e +o pipefail
     log_environment diagnose
-    diagnose_section "Docker 信息"
+    diagnose_section "Docker информация"
     docker info 2>&1 | head -n 80
-    diagnose_section "容器"
+    diagnose_section "контейнер"
     docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>&1
-    diagnose_section "网络"
+    diagnose_section "сеть"
     docker network ls 2>&1
-    diagnose_section "数据卷"
+    diagnose_section "том данных"
     docker volume ls 2>&1
-    diagnose_section "磁盘"
+    diagnose_section "диск"
     df -h 2>&1
-    diagnose_section "监听端口"
-    { ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null || echo "ss / netstat 均不可用"; } | head -n 60
-    diagnose_section "防火墙"
+    diagnose_section "порт прослушивания"
+    { ss -lntp 2>/dev/null || netstat -lntp 2>/dev/null || echo "ss / netstat все недоступны"; } | head -n 60
+    diagnose_section "firewall"
     if command -v ufw >/dev/null 2>&1; then ufw status 2>&1; fi
     if command -v firewall-cmd >/dev/null 2>&1; then
       firewall-cmd --state 2>&1
       firewall-cmd --list-ports 2>&1
     fi
-    diagnose_section "最近的运行日志（最多 3 份，每份最后 300 行）"
+    diagnose_section "Недавние логи запуска（не более 3 экземпляр / копия，в конце каждой копии 300 стр.）"
     if [[ -d "$log_dir" ]]; then
       while IFS= read -r file; do
         [[ -n "$file" ]] || continue
@@ -9232,21 +9869,21 @@ run_diagnose() {
         tail -n 300 "$file" 2>&1
       done < <(ls -1t "$log_dir"/*.log 2>/dev/null | head -n 3)
     else
-      echo "没有找到日志目录：$log_dir"
+      echo "Каталог логов не найден：$log_dir"
     fi
-    diagnose_section "恢复工作目录"
+    diagnose_section "восстановить рабочий каталог"
     ls -la "$restore_dir" 2>&1 | head -n 30
     while IFS= read -r file; do
       [[ -n "$file" ]] || continue
       printf -- '--- %s\n' "$file"
       cat "$file" 2>&1
     done < <(find "$restore_dir" -maxdepth 2 -name 'restore-result.json' 2>/dev/null | head -n 5)
-    diagnose_section "回滚资料目录"
+    diagnose_section "каталог материалов отката"
     ls -la "${RESTORE_ROLLBACK_BASE:-${HOME:-/tmp}/.docker_migrate_rollback}" 2>&1 | head -n 30
   } 2>&1 | log_redact >"$out"
   chmod 600 "$out" 2>/dev/null || true
-  printf '诊断文件已生成：%s\n' "$out" >&2
-  printf '提交 issue 时请附上这个文件。密钥与密码已自动隐藏，上传前也建议自己再检查一遍。\n' >&2
+  printf 'Диагностический файл создан：%s\n' "$out" >&2
+  printf 'фиксация issue приложите этот файл。ключи и пароли скрыты，Перед отправкой тоже стоит перепроверить。\n' >&2
 }
 
 if [[ "${DOCKER_MIGRATE_LIB_ONLY:-0}" == "1" ]]; then
@@ -9254,10 +9891,12 @@ if [[ "${DOCKER_MIGRATE_LIB_ONLY:-0}" == "1" ]]; then
 fi
 
 #####################################
-# 模式选择：1) 备份并传输 2) 下载并恢复
+# Выбор режима
 #####################################
 REQUESTED_MODE=""
 RESTORE_URL=""
+RESTORE_OFFLINE_PATH=""
+SERVE_INPUT=""
 declare -a ORIGINAL_ARGS=("$@")
 for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
   case "${ORIGINAL_ARGS[$arg_i]}" in
@@ -9266,22 +9905,41 @@ for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
       exit 0
       ;;
     --backup) REQUESTED_MODE=1 ;;
+    --serve | --serve-start)
+      REQUESTED_MODE=2
+      if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
+        SERVE_INPUT="${ORIGINAL_ARGS[$((arg_i + 1))]}"
+      fi
+      ;;
+    --serve-stop) REQUESTED_MODE=3 ;;
     --diagnose) REQUESTED_MODE=diagnose ;;
     --verbose | -v) DOCKER_MIGRATE_VERBOSE=1 ;;
     --check=*)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       export RESTORE_CHECK_ONLY=1
       RESTORE_URL="${ORIGINAL_ARGS[$arg_i]#*=}"
       ;;
     --restore=*)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       RESTORE_URL="${ORIGINAL_ARGS[$arg_i]#*=}"
       ;;
     --restore)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
         [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
         RESTORE_URL="${ORIGINAL_ARGS[$((arg_i + 1))]}"
+      fi
+      ;;
+    --restore-offline=*)
+      REQUESTED_MODE=5
+      RESTORE_OFFLINE_PATH="${ORIGINAL_ARGS[$arg_i]#*=}"
+      ;;
+    --restore-offline)
+      REQUESTED_MODE=5
+      if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
+        RESTORE_OFFLINE_PATH="${ORIGINAL_ARGS[$((arg_i + 1))]}"
       fi
       ;;
   esac
@@ -9293,10 +9951,14 @@ if [[ -n "$REQUESTED_MODE" ]]; then
   MODE_PICK="$REQUESTED_MODE"
 elif [[ -t 0 ]]; then
   show_banner
-  echo "请选择功能："
-  echo " 1) 备份容器并传输"
-  echo " 2) 下载备份并恢复"
-  read -rp "请输入序号 [回车=1]：" MODE_PICK || true
+  echo "Выберите действие:"
+  echo "  1) Создать резервную копию контейнеров"
+  echo "  2) Запустить сервер раздачи"
+  echo "  3) Остановить сервер раздачи"
+  echo "  4) Восстановление через сеть"
+  echo "  5) Восстановление из архива (офлайн)"
+  echo "  6) Диагностика"
+  read -rp "Номер пункта [Enter=1]: " MODE_PICK || true
   MODE_PICK="${MODE_PICK:-1}"
 else
   MODE_PICK=1
@@ -9304,26 +9966,38 @@ fi
 
 case "$MODE_PICK" in
   1) : ;;
-  diagnose)
-    run_diagnose
+  2)
+    serve_start_main "$SERVE_INPUT"
     exit 0
     ;;
-  2)
+  3)
+    serve_stop_main
+    exit 0
+    ;;
+  4)
     restore_main "$RESTORE_URL"
     exit 0
     ;;
+  5)
+    restore_offline_main "$RESTORE_OFFLINE_PATH"
+    exit 0
+    ;;
+  6 | diagnose)
+    run_diagnose
+    exit 0
+    ;;
   *)
-    RED "[ERR] 无效选择：${MODE_PICK}"
+    RED "[ERR] Неверный выбор: ${MODE_PICK}"
     exit 1
     ;;
 esac
 
 #####################################
-# 依赖检测 / 安装
+# проверка зависимостей / установка
 #####################################
 log_init backup "${ORIGINAL_ARGS[@]}"
 
-# 锁与清理流程就绪前的退出：失败时保留日志并告诉用户位置。
+# Выход до готовности lock и процесса очистки：При сбое сохранить лог и сказать, где он лежит。
 backup_early_exit() {
   local rc="$1"
   trap - EXIT
@@ -9331,13 +10005,13 @@ backup_early_exit() {
     log_finish 1
   else
     stage_fail
-    [[ -z "${DM_LOG_FILE:-}" ]] || printf '日志：%s\n' "$DM_LOG_FILE" >&2
+    [[ -z "${DM_LOG_FILE:-}" ]] || printf 'журнал：%s\n' "$DM_LOG_FILE" >&2
   fi
   exit "$rc"
 }
 trap 'backup_early_exit $?' EXIT
 
-stage_begin 1 7 "检查环境"
+stage_begin 1 7 "проверка окружения"
 PKGMGR="$(pm_detect)"
 
 case "$PKGMGR" in
@@ -9390,7 +10064,7 @@ case "$PKGMGR" in
   none)
     for required_bin in curl jq tar find gzip openssl docker; do
       if ! command -v "$required_bin" >/dev/null 2>&1; then
-        error_user "缺少命令 ${required_bin}，且没有可用的包管理器" "请手动安装 ${required_bin} 后重试"
+        error_user "нет команды ${required_bin}，и нет доступного менеджера пакетов" "установите вручную ${required_bin} затем повторите"
         exit 1
       fi
     done
@@ -9399,7 +10073,7 @@ esac
 ensure_docker_running
 
 #####################################
-# 参数解析
+# разбор параметров
 #####################################
 NO_STOP=0
 INCLUDE_LIST=""
@@ -9425,14 +10099,14 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      error_user "未知参数：$1" "运行 --help 查看可用参数"
+      error_user "неизвестный параметр：$1" "работа --help посмотреть доступные параметры"
       exit 1
       ;;
   esac
 done
 
 #####################################
-# Bundle 路径与 ID
+# Bundle путь и ID
 #####################################
 DEFAULT_PORT="${PORT:-8080}"
 PORT="$(pick_free_port "$DEFAULT_PORT")"
@@ -9442,10 +10116,10 @@ RID="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)"
 BUNDLE_ROOT="${WORKDIR}/bundle"
 BUNDLE="${BUNDLE_ROOT}/${RID}"
 mkdir -p "${BUNDLE}"/{runs,volumes,binds,compose,meta,networks}
-detail "迁移包工作目录：${BUNDLE}"
+detail "рабочий каталог пакета миграции：${BUNDLE}"
 
 #####################################
-# 并发锁：防止同机同时运行两个实例互相干扰
+# блокировка при параллельном доступе：Чтобы два экземпляра на одной машине не мешали друг другу
 #####################################
 LOCK_BASE="${DOCKER_MIGRATE_LOCK_BASE:-${HOME:-${WORKDIR}}/.docker_migrate_locks}"
 mkdir -p "$LOCK_BASE"
@@ -9457,11 +10131,11 @@ if command -v flock >/dev/null 2>&1; then
   LOCK_METHOD="flock"
   exec 200>"$LOCKFILE"
   if ! flock -n 200 2>/dev/null; then
-    error_user "本机已有另一个迁移任务正在运行" "等待它结束后重试"
+    error_user "на этой машине уже идёт другая миграция" "Дождитесь завершения и повторите"
     exit 1
   fi
 elif ! mkdir "$LOCKDIR" 2>/dev/null; then
-  error_user "本机已有另一个迁移任务正在运行" "确认没有其他任务后，删除 ${LOCKDIR} 再重试"
+  error_user "на этой машине уже идёт другая миграция" "После подтверждения отсутствия других задач，удалить ${LOCKDIR} повторите снова"
   exit 1
 fi
 
@@ -9475,24 +10149,25 @@ SOURCE_RESTORED_COUNT=0
 HTTP_WAS_STARTED=0
 HTTP_EXIT_UNEXPECTED=0
 HTTP_DIAGNOSTICS_SHOWN=0
-HTTP_CLEANUP_STATUS="未启动"
-CLEANUP_STATUS="未执行"
+PRESERVE_PACKAGE="${PRESERVE_PACKAGE:-0}"
+HTTP_CLEANUP_STATUS="не запускался"
+CLEANUP_STATUS="не выполнено"
 
 cleanup_http() {
   if ((HTTP_WAS_STARTED == 0)); then
-    HTTP_CLEANUP_STATUS="未启动"
+    HTTP_CLEANUP_STATUS="не запускался"
     return 0
   fi
   if ((HTTP_EXIT_UNEXPECTED == 1)); then
     SHPID=""
-    HTTP_CLEANUP_STATUS="异常退出"
+    HTTP_CLEANUP_STATUS="аварийное завершение"
     return 1
   fi
   if [[ -n "${SHPID:-}" ]] && kill -0 "${SHPID}" 2>/dev/null; then
     if ! kill "${SHPID}" 2>/dev/null; then
       if kill -0 "${SHPID}" 2>/dev/null; then
         HTTP_EXIT_UNEXPECTED=1
-        HTTP_CLEANUP_STATUS="未能停止，请人工检查进程 ${SHPID}"
+        HTTP_CLEANUP_STATUS="не удалось остановить，проверьте процесс вручную ${SHPID}"
         return 1
       fi
     else
@@ -9500,7 +10175,7 @@ cleanup_http() {
     fi
   fi
   SHPID=""
-  HTTP_CLEANUP_STATUS="已停止"
+  HTTP_CLEANUP_STATUS="остановлен"
 }
 
 hard_clean() {
@@ -9508,18 +10183,27 @@ hard_clean() {
   cleanup_snapshot_images || failed=1
   [[ -z "${BUNDLE:-}" ]] || rm -rf "${BUNDLE}" 2>/dev/null || failed=1
   [[ -z "${SINGLE_TAR_PATH:-}" ]] || rm -f "${SINGLE_TAR_PATH}" 2>/dev/null || failed=1
-  [[ -z "${ENCRYPTED_TAR_PATH:-}" ]] || rm -f "${ENCRYPTED_TAR_PATH}" 2>/dev/null || failed=1
   [[ -z "${ENCRYPTED_PARTIAL_PATH:-}" ]] || rm -f "${ENCRYPTED_PARTIAL_PATH}" 2>/dev/null || failed=1
-  [[ -z "${PLAN_PATH:-}" ]] || rm -f "${PLAN_PATH}" 2>/dev/null || failed=1
+  if [[ "${PRESERVE_PACKAGE:-0}" != "1" ]]; then
+    [[ -z "${ENCRYPTED_TAR_PATH:-}" ]] || rm -f "${ENCRYPTED_TAR_PATH}" 2>/dev/null || failed=1
+    [[ -z "${PLAN_PATH:-}" ]] || rm -f "${PLAN_PATH}" 2>/dev/null || failed=1
+    if [[ -n "${ENCRYPTED_TAR_PATH:-}" ]]; then
+      rm -f "$(dm_meta_path_for_archive "$ENCRYPTED_TAR_PATH" 2>/dev/null || true)" 2>/dev/null || true
+    fi
+  fi
   [[ -z "${BUNDLE_ROOT:-}" ]] || rm -rf "${BUNDLE_ROOT}/_bb_http_serve" 2>/dev/null || failed=1
   [[ -z "${BUNDLE_ROOT:-}" ]] || rm -f "${BUNDLE_ROOT}/nc_http_response.http" 2>/dev/null || failed=1
   if [[ "$preserve_http_log" != "1" && -n "${HTTP_LOG:-}" ]]; then
     rm -f "$HTTP_LOG" 2>/dev/null || failed=1
   fi
   if ((failed == 0)); then
-    CLEANUP_STATUS="临时迁移文件已删除"
+    if [[ "${PRESERVE_PACKAGE:-0}" == "1" ]]; then
+      CLEANUP_STATUS="временные файлы удалены; зашифрованный пакет сохранён"
+    else
+      CLEANUP_STATUS="временные файлы миграции удалены"
+    fi
   else
-    CLEANUP_STATUS="部分临时文件未能删除，请人工检查"
+    CLEANUP_STATUS="часть временных файлов не удалена, проверьте вручную"
   fi
   return "$failed"
 }
@@ -9534,12 +10218,12 @@ restart_source_containers() {
   if ((observed_total > SOURCE_RESTORE_EXPECTED)); then
     SOURCE_RESTORE_EXPECTED=$observed_total
   fi
-  detail "恢复源服务器容器原始运行状态（共 ${#STOPPED_ON_BACKUP[@]} 个）"
+  detail "Восстановить исходное состояние контейнеров на источнике（всего ${#STOPPED_ON_BACKUP[@]}  ）"
   local ok=0 fail=0 record n original_state current_state restore_ok
   local -a remaining=()
   for record in "${STOPPED_ON_BACKUP[@]}"; do
     IFS=$'\t' read -r n original_state <<<"$record"
-    detail "恢复源容器状态：${n}（${original_state}）"
+    detail "восстановить состояние исходного контейнера：${n}（${original_state}）"
     current_state="$(docker inspect -f '{{.State.Status}}' "$n" 2>/dev/null || echo missing)"
     restore_ok=1
     case "$original_state" in
@@ -9548,7 +10232,7 @@ restart_source_containers() {
           case "$current_state" in
             running | restarting) ;;
             *)
-              run_with_activity "启动源容器：$n" \
+              run_with_activity "запуск контейнеров на исходном сервере：$n" \
                 dm_quiet run_with_timeout 60 docker start "$n" || restore_ok=0
               ;;
           esac
@@ -9560,17 +10244,17 @@ restart_source_containers() {
           running | restarting) ;;
           paused) dm_quiet docker unpause "$n" || restore_ok=0 ;;
           *)
-            run_with_activity "启动源容器：$n" \
+            run_with_activity "запуск контейнеров на исходном сервере：$n" \
               dm_quiet run_with_timeout 60 docker start "$n" || restore_ok=0
             ;;
         esac
         ;;
     esac
     if ((restore_ok == 1)); then
-      detail "源容器已恢复：${n}"
+      detail "контейнеры на исходном сервере восстановлены：${n}"
       ok=$((ok + 1))
     else
-      detail "源容器恢复失败：${n}"
+      detail "не удалось восстановить исходный контейнер：${n}"
       fail=$((fail + 1))
       remaining+=("$record")
     fi
@@ -9578,11 +10262,11 @@ restart_source_containers() {
   STOPPED_ON_BACKUP=("${remaining[@]}")
   SOURCE_RESTORED_COUNT=$((SOURCE_RESTORE_EXPECTED - ${#STOPPED_ON_BACKUP[@]}))
   if ((fail > 0)); then
-    error_user "有 ${fail} 个源容器未能恢复原来的运行状态" \
-      "立即执行 docker ps -a 检查，并用 docker start <容器名> 手动启动"
+    error_user " есть  ${fail} Исходных контейнеров не удалось вернуть в прежнее состояние run" \
+      "выполнить немедленно docker ps -a проверка，и использовать docker start <имя контейнера> ручной запуск"
     return 1
   fi
-  detail "源容器已恢复：${ok}/${attempted}"
+  detail "контейнеры на исходном сервере восстановлены：${ok}/${attempted}"
 }
 
 graceful_exit() {
@@ -9598,10 +10282,10 @@ graceful_exit() {
   if ! restart_source_containers; then
     ((rc != 0)) || rc=1
   fi
-  # 由仍待恢复的 write-ahead 记录推导结果，避免信号落在两次账本赋值之间
-  # 时出现重复计数或明明已恢复却少计数。
+  # из ещё не восстановленных write-ahead записать результат вывода，Чтобы сигнал не попал между двумя присвоениями ledger
+  # Дублирование счётчиков или меньше счётчиков при уже восстановленном состоянии。
   SOURCE_RESTORED_COUNT=$((SOURCE_RESTORE_EXPECTED - ${#STOPPED_ON_BACKUP[@]}))
-  if ! run_with_activity "清理源端临时文件与快照" hard_clean "$HTTP_EXIT_UNEXPECTED"; then
+  if ! run_with_activity "Очистить временные файлы и снимки на источнике" hard_clean "$HTTP_EXIT_UNEXPECTED"; then
     ((rc != 0)) || rc=1
   fi
   if [[ "$LOCK_METHOD" == "flock" ]]; then
@@ -9610,27 +10294,38 @@ graceful_exit() {
     rmdir "$LOCKDIR" 2>/dev/null || true
   fi
 
-  if ((SOURCE_TRANSFER_PUBLISHED == 1)); then
-    package_line="已生成、完成加密并提供下载"
+  if ((SOURCE_PACKAGE_READY == 1)) && [[ "${PRESERVE_PACKAGE:-0}" == "1" ]]; then
+    package_line="зашифрованный пакет сохранён（сервер раздачи не запущен）"
+  elif ((SOURCE_TRANSFER_PUBLISHED == 1)); then
+    package_line="сгенерировано、Шифрование завершено, доступна загрузка"
   elif ((SOURCE_PACKAGE_READY == 1)); then
-    package_line="已生成并完成加密，但未成功发布下载"
+    package_line="Сформировано и зашифровано，Но публикация загрузки не удалась"
   else
-    package_line="未完成"
+    package_line="не завершено"
   fi
   if ((SOURCE_RESTORE_EXPECTED == 0)); then
-    source_line="无需恢复（本次未改变源容器状态）"
+    source_line="восстановление не требуется（Состояние исходных контейнеров в этот раз не менялось）"
   elif ((SOURCE_RESTORED_COUNT == SOURCE_RESTORE_EXPECTED)); then
-    source_line="已恢复 ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}"
+    source_line="восстановлено ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}"
   else
-    source_line="恢复不完整 ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}，请立即人工检查"
+    source_line="восстановление неполное ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}，немедленно проверьте вручную"
   fi
   final_rc="$rc"
   if ((rc == 0)) || {
     [[ "$initial_rc" == "129" || "$initial_rc" == "130" || "$initial_rc" == "143" ]] &&
-      ((SOURCE_TRANSFER_PUBLISHED == 1)) &&
+      ((SOURCE_PACKAGE_READY == 1)) &&
       ((SOURCE_RESTORED_COUNT == SOURCE_RESTORE_EXPECTED)) &&
-      [[ "$HTTP_CLEANUP_STATUS" == "已停止" ]] &&
-      [[ "$CLEANUP_STATUS" == "临时迁移文件已删除" ]]
+      {
+        [[ "${PRESERVE_PACKAGE:-0}" == "1" ]] ||
+        {
+          ((SOURCE_TRANSFER_PUBLISHED == 1)) &&
+          [[ "$HTTP_CLEANUP_STATUS" == "остановлен" ]] &&
+          {
+            [[ "$CLEANUP_STATUS" == "временные файлы миграции удалены" ]] ||
+            [[ "$CLEANUP_STATUS" == "временные файлы удалены; зашифрованный пакет сохранён" ]]
+          }
+        }
+      }
   }; then
     status="SUCCESS"
     final_rc=0
@@ -9651,7 +10346,7 @@ graceful_exit() {
   exit "$final_rc"
 }
 
-# 从获得锁开始，任何正常退出、错误或信号都会恢复源容器并清理临时包。
+# с момента получения блокировки，любой нормальный выход、При ошибке или сигнале восстановить исходные контейнеры и убрать временные пакеты。
 trap 'graceful_exit $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -9660,9 +10355,9 @@ DM_SUMMARY_ARMED=1
 stage_end "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
 
 #####################################
-# 容器选择（支持 compose 分组）
+# выбор контейнера（поддержка compose группировка）
 #####################################
-stage_begin 2 7 "选择容器"
+stage_begin 2 7 "выбор контейнеров"
 if [[ -n "$INCLUDE_LIST" ]]; then
   declare -A INCLUDE_ID_BY_NAME=()
   include_container_count=0
@@ -9672,29 +10367,29 @@ if [[ -n "$INCLUDE_LIST" ]]; then
     include_container_count=$((include_container_count + 1))
   done < <(docker ps -a --format '{{.ID}}\t{{.Names}}')
   ((include_container_count > 0)) || {
-    error_user "本机没有任何容器（运行中或已停止）"
+    error_user "На этой машине нет контейнеров（Работает или остановлен）"
     exit 1
   }
   IFS=',' read -r -a NAMES <<<"$INCLUDE_LIST"
   for n in "${NAMES[@]}"; do
     n="$(echo "$n" | xargs)"
     [[ -z "$n" ]] && continue
-    # 一次性建立精确 name -> ID 索引，避免每个 --include 名称都重新扫描 Docker。
+    # однократно установить точное name -> ID индекс，избегать для каждого --include имена пересканировать заново Docker。
     id="${INCLUDE_ID_BY_NAME[$n]:-}"
     if [[ -n "$id" ]]; then
       IDS+=("$id")
     else
-      warn_user "未找到容器：$n"
+      warn_user "контейнер не найден：$n"
     fi
   done
   ((${#IDS[@]})) || {
-    error_user "--include 没有匹配到任何容器" "执行 docker ps -a 确认容器名称"
+    error_user "--include Ни один контейнер не найден" "выполнение docker ps -a подтвердить имя контейнера"
     exit 1
   }
 else
   mapfile -t PS_LINES < <(docker ps -a --format '{{.ID}} {{.Names}}')
   ((${#PS_LINES[@]})) || {
-    error_user "本机没有任何容器（运行中或已停止）"
+    error_user "На этой машине нет контейнеров（Работает или остановлен）"
     exit 1
   }
 
@@ -9710,41 +10405,41 @@ else
 
   scan_total=${#PS_LINES[@]}
   scan_index=0
-  detail "识别容器与 Compose 分组（共 ${scan_total} 个）"
+  detail "определить контейнер и Compose группировка（всего ${scan_total}  ）"
   for line in "${PS_LINES[@]}"; do
     scan_index=$((scan_index + 1))
     id="${line%% *}"
     cname="${line#* }"
     [[ -z "$cname" || "$cname" == "$id" ]] && cname="$id"
-    progress_count "识别容器" "$scan_index" "$scan_total" "$cname"
+    progress_count "идентификация контейнера" "$scan_index" "$scan_total" "$cname"
     NAME_OF_ID["$id"]="$cname"
 
     j="$(docker inspect "$id")"
     proj=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$j")
     wdir=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$j")
 
-    # 面板管理容器检测：btpanel/baota/1Panel 自身 — 标记警告
+    # Обнаружение управляющего контейнера панели：btpanel/baota/1Panel собственный — пометить предупреждением
     panel_warn=""
     img_name="$(jq -r '.[0].Config.Image // ""' <<<"$j")"
     case "$img_name" in
       *btpanel* | *baota* | *1panel* | *1Panel*)
         PANEL_CONTAINERS+=("$id")
-        panel_warn=" [⚡ 面板管理容器，迁移可能导致管理界面异常]"
+        panel_warn=" [⚡ контейнеры в панели，Миграция может нарушить работу панели управления]"
         ;;
     esac
-    # 检测挂载了面板关键路径的容器
+    # Найти контейнеры, монтирующие критичные пути панели
     mounts_json="$(jq -r '.[0].Mounts[]?.Source // empty' <<<"$j" 2>/dev/null || true)"
     case "$mounts_json" in
       *"/www/server/panel/"* | *"/opt/1panel/"*)
         if [[ -z "$panel_warn" ]]; then
           PANEL_CONTAINERS+=("$id")
-          panel_warn=" [⚡ 挂载了面板关键路径，请确认是否为管理容器]"
+          panel_warn=" [⚡ Смонтированы критичные пути панели，Подтвердите, что это управляющий контейнер]"
         fi
         ;;
     esac
     PANEL_WARN_OF["$id"]="$panel_warn"
-    # 兼容 docker-compose v1（无 working_dir label）：将 v1 的 project 容器也归入 compose 组。
-    # v1 缺少 working_dir 时，使用 compose config_files 中第一个文件的父目录作为 wdir。
+    # совместимость docker-compose v1（ нет  working_dir label）：  v1   project контейнер также относится к compose группа。
+    # v1 отсутствует working_dir  время ，использовать compose config_files Родительский каталог первого файла как wdir。
     if [[ -z "$wdir" && -n "$proj" ]]; then
       cfgs_raw=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$j")
       if [[ -n "$cfgs_raw" ]]; then
@@ -9776,8 +10471,8 @@ else
     fi
   done
 
-  # 关键修复：只有一个容器的 compose 项目归类为“独立容器”。
-  # 这样 danmu_api 这类单容器项目会走 docker run 恢复路径，从 inspect 还原 -p 端口。
+  # критическое исправление：только один контейнер compose проект классифицируется как“отдельный контейнер”。
+  # таким образом danmu_api Такие одноконтейнерные проекты пойдут по docker run путь восстановления， из  inspect восстановление -p порт。
   if ((${#GROUP_KEYS[@]})); then
     declare -a TRUE_GROUP_KEYS=()
     for key in "${GROUP_KEYS[@]}"; do
@@ -9800,7 +10495,7 @@ else
   idx=0
   stage_hold
   if ((${#STANDALONE_IDS[@]})); then
-    BLUE "独立 docker 容器："
+    BLUE "независимый docker контейнер："
     for i in "${!STANDALONE_IDS[@]}"; do
       idx=$((idx + 1))
       id="${STANDALONE_IDS[$i]}"
@@ -9814,13 +10509,13 @@ else
   fi
 
   if ((${#PANEL_CONTAINERS[@]})); then
-    YEL " ⚡ 提示：检测到面板管理容器（btpanel/1Panel/baota），迁移可能导致面板界面异常。"
-    YEL "    建议仅迁移业务容器，排除面板管理容器。"
+    YEL " ⚡ подсказка：Обнаружен управляющий контейнер панели（btpanel/1Panel/baota），Миграция может нарушить интерфейс панели。"
+    YEL "    Рекомендуется мигрировать только рабочие контейнеры，Исключить управляющий контейнер панели。"
     echo ""
   fi
 
   if ((${#GROUP_KEYS[@]})); then
-    BLUE "docker compose 容器组："
+    BLUE "docker compose группа контейнеров："
     for key in "${GROUP_KEYS[@]}"; do
       idx=$((idx + 1))
       label_display=""
@@ -9833,15 +10528,15 @@ else
   fi
 
   if ((idx == 0)); then
-    error_user "没有可迁移的容器"
+    error_user "Нет контейнеров для миграции"
     exit 1
   fi
 
   if [[ ! -t 0 ]]; then
-    error_user "非交互模式无法选择容器" "用 --include=容器名1,容器名2 指定要迁移的容器"
+    error_user "В неинтерактивном режиме нельзя выбрать контейнеры" "  --include=имя контейнера1,имя контейнера2 Указать контейнеры для миграции"
     exit 1
   fi
-  read -rp "请输入要迁移的序号 [回车=全部 / 逗号分隔，如 1,3]： " PICK
+  read -rp "Введите номера контейнеров для миграции [Enter=всё / разделение запятыми，например 1,3]： " PICK
   if [[ -z "$PICK" ]]; then
     IDS=("${STANDALONE_IDS[@]}")
     for key in "${GROUP_KEYS[@]}"; do
@@ -9854,12 +10549,12 @@ else
       t="$(echo "$t" | xargs)"
       [[ -z "$t" ]] && continue
       if ! [[ "$t" =~ ^[0-9]+$ ]]; then
-        warn_user "忽略无效的序号：$t"
+        warn_user "игнорировать недопустимый номер：$t"
         continue
       fi
       num="$t"
       if ((num < 1 || num > idx)); then
-        warn_user "忽略超出范围的序号：$t"
+        warn_user "Игнорировать номера вне диапазона：$t"
         continue
       fi
       kind="${MENU_KIND[$num]}"
@@ -9880,16 +10575,16 @@ else
       fi
     done
     ((${#IDS[@]})) || {
-      error_user "没有选择任何容器"
+      error_user "Не выбран ни один контейнер"
       exit 1
     }
   fi
 fi
 
 #####################################
-# 自动纳入被依附的容器
+# Автоматически включить зависимые контейнеры
 #####################################
-# --network/--pid/--ipc container:X 的容器离开 X 无法启动，自动把 X 一并迁移。
+# --network/--pid/--ipc container:X контейнер покидает X не удалось запустить，автоматически X мигрировать вместе。
 dependency_added=1
 while ((dependency_added == 1)); do
   dependency_added=0
@@ -9899,7 +10594,7 @@ while ((dependency_added == 1)); do
       dep_ref="${dep_mode#container:}"
       dep_id="$(docker inspect -f '{{.Id}}' "$dep_ref" 2>/dev/null || true)"
       if [[ -z "$dep_id" ]]; then
-        BACKUP_FAILURES+=("容器 ${id} 依附的容器 ${dep_ref:0:12} 不存在")
+        BACKUP_FAILURES+=("контейнер ${id} зависимый контейнер ${dep_ref:0:12} не существует")
         continue
       fi
       dep_selected=0
@@ -9908,7 +10603,7 @@ while ((dependency_added == 1)); do
       done
       ((dep_selected == 0)) || continue
       dep_name="$(docker inspect -f '{{.Name}}' "$dep_id" 2>/dev/null | sed 's#^/##')"
-      warn_user "自动加入被依附的容器 ${dep_name:-${dep_id:0:12}}（选中的容器要借用它的网络，必须一起迁移）"
+      warn_user "Автоматически добавить зависимые контейнеры ${dep_name:-${dep_id:0:12}}（Выбранные контейнеры используют её сеть，нужно мигрировать вместе）"
       IDS+=("${dep_id:0:12}")
       dependency_added=1
     done < <(docker inspect -f '{{.HostConfig.NetworkMode}}
@@ -9919,12 +10614,12 @@ while ((dependency_added == 1)); do
 done
 
 # shellcheck disable=SC2154
-stage_end "${#IDS[@]} 个容器"
+stage_end "${#IDS[@]}  контейнеров"
 
 #####################################
-# 元数据采集
+# сбор метаданных
 #####################################
-stage_begin 3 7 "读取配置"
+stage_begin 3 7 "чтение конфигурации"
 declare -A IMGSET=()
 declare -A NETWORKS=()
 declare -A CONTAINER_NAME=()
@@ -9935,17 +10630,17 @@ declare -A SELECTED_COMPOSE_COUNT=()
 declare -A COMPOSE_SERVICE_COUNT=()
 declare -A SELECTED_INSPECT_JSON=()
 
-# 关键修复：重新按最终选择的容器统计 compose 分组数量，避免菜单阶段归类为单容器，元数据阶段又被重新归为 compose。
+# критическое исправление：Пересчитать статистику по финально выбранным контейнерам compose число групп，Чтобы этап меню не классифицировался как один контейнер，Этап метаданных снова отнесён к категории compose。
 metadata_total=${#IDS[@]}
 metadata_index=0
 for id in "${IDS[@]}"; do
   metadata_index=$((metadata_index + 1))
   jtmp="$(docker inspect "$id")"
-  progress_count "分析容器" "$metadata_index" "$metadata_total" "$(jq -r '.[0].Name | ltrimstr("/")' <<<"$jtmp")"
+  progress_count "анализ контейнеров" "$metadata_index" "$metadata_total" "$(jq -r '.[0].Name | ltrimstr("/")' <<<"$jtmp")"
   SELECTED_INSPECT_JSON["$id"]="$jtmp"
   projtmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$jtmp")
   wdirtmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$jtmp")
-  # 兼容 v1：缺少 working_dir 时从 config_files 推断
+  # совместимость v1：отсутствует working_dir при извлечении из config_files вывести
   if [[ -z "$wdirtmp" && -n "$projtmp" ]]; then
     cfgstmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$jtmp")
     if [[ -n "$cfgstmp" ]]; then
@@ -9970,7 +10665,7 @@ for id in "${IDS[@]}"; do
   metadata_index=$((metadata_index + 1))
   j="${SELECTED_INSPECT_JSON[$id]}"
   name=$(jq -r '.[0].Name | ltrimstr("/")' <<<"$j")
-  progress_count "读取容器配置" "$metadata_index" "$metadata_total" "$name"
+  progress_count "читать конфигурацию контейнера" "$metadata_index" "$metadata_total" "$name"
   img=$(jq -r '.[0].Config.Image' <<<"$j")
   CONTAINER_NAME["$id"]="$name"
   IMGSET["$img"]=1
@@ -9978,7 +10673,7 @@ for id in "${IDS[@]}"; do
   proj=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$j")
   wdir=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$j")
   cfgs=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$j")
-  # 兼容 v1：缺少 working_dir 时从 config_files 推断
+  # совместимость v1：отсутствует working_dir при извлечении из config_files вывести
   if [[ -z "$wdir" && -n "$proj" ]]; then
     if [[ -n "$cfgs" ]]; then
       mapfile -t cfgs_arr < <(compose_config_files_split "$cfgs")
@@ -10005,14 +10700,14 @@ for id in "${IDS[@]}"; do
       service_key="${key}|${compose_service}"
       COMPOSE_SERVICE_COUNT["$service_key"]=$((${COMPOSE_SERVICE_COUNT["$service_key"]:-0} + 1))
     else
-      BACKUP_FAILURES+=("Compose 容器缺少 service 标签：$name")
+      BACKUP_FAILURES+=("Compose в контейнере отсутствует service метка：$name")
     fi
   else
     CONTAINER_IS_COMPOSE["$id"]=0
   fi
 
-  # 所有选中容器的非内置网络都要保存。多服务 Compose 的 external 网络
-  # 也依赖这里的完整 driver/IPAM/options，不能只采集独立容器网络。
+  # Сохранить все не встроенные сети выбранных контейнеров。несколько сервисов Compose   external сеть
+  # Также зависит от полноты здесь driver/IPAM/options，Нельзя собирать только сети отдельных контейнеров。
   mapfile -t nets < <(jq -r '.[0].NetworkSettings.Networks | keys[]?' <<<"$j" || true)
   for n in "${nets[@]}"; do
     case "$n" in bridge | host | none) : ;; *) NETWORKS["$n"]=1 ;; esac
@@ -10021,7 +10716,7 @@ for id in "${IDS[@]}"; do
   echo "$j" >"${BUNDLE}/meta/${name}.inspect.json"
 done
 
-# 保存选中容器使用的自定义网络定义，而不只保存网络名称。
+# Сохранить определения пользовательских сетей выбранных контейнеров，А не только имя сети。
 for network_name in "${!NETWORKS[@]}"; do
   network_id="$(printf '%s' "$network_name" | cksum | awk '{print $1}')"
   if ! docker network inspect "$network_name" | jq '.[0] | {
@@ -10038,22 +10733,22 @@ for network_name in "${!NETWORKS[@]}"; do
         config: (.IPAM.Config // [])
       }
     }' >"${BUNDLE}/networks/${network_id}.json"; then
-    BACKUP_FAILURES+=("网络元数据采集失败：$network_name")
+    BACKUP_FAILURES+=("Не удалось собрать метаданные сети：$network_name")
   fi
 done
 
 #####################################
-# 打包 Compose 配置（绝对/相对路径）
+# упаковка Compose конфигурация（абсолютный/относительный путь）
 #####################################
 if ((${#COMPOSE_GROUP[@]})); then
-  detail "打包 Docker Compose 项目配置"
+  detail "упаковка Docker Compose конфигурация проекта"
   compose_total=${#COMPOSE_GROUP[@]}
   compose_index=0
   for key in "${!COMPOSE_GROUP[@]}"; do
     compose_index=$((compose_index + 1))
     proj="${key%%|*}"
     wdir="${key#*|}"
-    progress_count "采集 Compose 配置" "$compose_index" "$compose_total" "$proj"
+    progress_count "сбор Compose конфигурация" "$compose_index" "$compose_total" "$proj"
     dest="${BUNDLE}/compose/${proj}"
     mkdir -p "$dest"
     cfgs="${COMPOSE_CFGS[$key]:-}"
@@ -10076,7 +10771,7 @@ if ((${#COMPOSE_GROUP[@]})); then
           cp -a "$src" "$dest/"
           CFG_SOURCE_ARGS+=(-f "$src")
         else
-          BACKUP_FAILURES+=("Compose 配置文件缺失：$src")
+          BACKUP_FAILURES+=("Compose отсутствует файл конфигурации：$src")
         fi
       done
     fi
@@ -10087,10 +10782,10 @@ if ((${#COMPOSE_GROUP[@]})); then
       fi
     done
 
-    # 使用全部 -f 文件生成规范配置，合并覆盖文件并解析 env_file。
+    # использовать всё -f Файл формирует нормативную конфигурацию，Объединить файлы override и разобрать env_file。
     if ((${#CFG_SOURCE_ARGS[@]} > 0)); then
       resolved_tmp="${dest}/.resolved_config.yml.tmp"
-      detail "解析 Compose 配置：$proj"
+      detail "разбор Compose конфигурация：$proj"
       compose_log="${DM_LOG_FILE:-/dev/null}"
       if docker compose version >/dev/null 2>&1 &&
         { docker compose -p "$proj" --project-directory "$wdir" "${CFG_SOURCE_ARGS[@]}" config --no-path-resolution >"$resolved_tmp" 2>>"$compose_log" ||
@@ -10101,11 +10796,11 @@ if ((${#COMPOSE_GROUP[@]})); then
         mv "$resolved_tmp" "${dest}/_resolved_config.yml"
       else
         rm -f "$resolved_tmp"
-        warn_user "Compose 项目 ${proj} 无法生成解析后的配置，将使用原始配置文件"
+        warn_user "Compose проект ${proj} Не удалось сформировать разобранную конфигурацию，Будет использован исходный файл конфигурации"
       fi
     fi
 
-    # 原始配置回退：收集常见 env_file 语法并保留相对目录结构。
+    # откат к исходной конфигурации：собрать типичные env_file Сохранить синтаксис и относительную структуру каталогов。
     for cfg in "$dest"/*.yml "$dest"/*.yaml; do
       [[ -f "$cfg" ]] || continue
       while IFS= read -r ef; do
@@ -10129,66 +10824,66 @@ if ((${#COMPOSE_GROUP[@]})); then
   done
 fi
 
-# 读取配置时发现的问题在停机之前就报告，避免为一个配置错误让旧服务器白白停机。
+# Проблемы конфигурации при чтении сообщать до остановки，Не останавливать старый сервер впустую из‑за одной ошибки конфигурации。
 for service_key in "${!COMPOSE_SERVICE_COUNT[@]}"; do
   if ((${COMPOSE_SERVICE_COUNT[$service_key]} > 1)); then
-    BACKUP_FAILURES+=("Compose 服务存在多个副本，无法逐容器保留可写层：${service_key##*|}")
+    BACKUP_FAILURES+=("Compose у службы несколько реплик，Нельзя сохранить writable layer по каждому контейнеру：${service_key##*|}")
   fi
 done
 if ((${#BACKUP_FAILURES[@]} > 0)); then
   case "${BACKUP_FAILURES[0]}" in
-    "Compose 服务存在多个副本"*) failure_hint="请只迁移单副本的 Compose 服务，或先把副本数缩减为 1" ;;
-    "Compose 配置文件缺失"*) failure_hint="确认 Compose 项目的配置文件还在启动时的位置；移动过目录的话，请在新位置重新执行 docker compose up -d 后再备份" ;;
-    *"依附的容器"*) failure_hint="先启动它依附的容器，或把两个容器一起迁移" ;;
-    *) failure_hint="运行 --diagnose 生成诊断包并反馈问题" ;;
+    "Compose у службы несколько реплик"*) failure_hint="Мигрируйте только с одной репликой Compose служба，Или сначала уменьшить число реплик до 1" ;;
+    "Compose отсутствует файл конфигурации"*) failure_hint="подтвердите Compose Конфиг проекта остаётся там, где был при старте；если каталог перемещали，Выполните снова в новом месте docker compose up -d затем выполнить резервное копирование" ;;
+    *"зависимый контейнер"*) failure_hint="Сначала запустите контейнеры, от которых зависит，Или мигрировать оба контейнера вместе" ;;
+    *) failure_hint="работа --diagnose Собрать диагностический пакет и сообщить о проблеме" ;;
   esac
   error_user "${BACKUP_FAILURES[0]}" "$failure_hint"
   exit 1
 fi
 
 #####################################
-# 预拉取卷操作镜像，避免把下载时间计入后面的停机快照窗口
+# Заранее загрузить образ для операций с volume，Не включать время загрузки в окно остановки для снимка
 #####################################
 if docker image inspect alpine:3.20 >/dev/null 2>&1; then
-  detail "卷操作镜像 alpine:3.20 已存在"
+  detail "образ для операций с томами alpine:3.20 уже существует"
 else
-  DM_PROGRESS_HINT="正在从 Docker Hub 下载，网络较慢时可能需要几分钟" \
-    run_with_activity "拉取卷操作镜像 alpine:3.20" dm_quiet docker pull alpine:3.20 ||
-    warn_user "无法拉取 alpine:3.20，打包数据卷时可能失败"
+  DM_PROGRESS_HINT="загрузка из Docker Hub скачивание，при медленной сети может занять несколько минут" \
+    run_with_activity "Загрузить образ для операций с volume alpine:3.20" dm_quiet docker pull alpine:3.20 ||
+    warn_user "не удаётся загрузить alpine:3.20，Сбой возможен при упаковке volume"
 fi
 
 #####################################
-# 检查未选中容器是否仍在写共享挂载
+# Проверить, пишут ли невыбранные контейнеры в общие mount
 #####################################
 declare -a SHARED_MOUNT_ROWS=()
 mapfile -t SHARED_MOUNT_ROWS < <(
-  run_with_activity "检查与其他容器共享的数据" \
+  run_with_activity "Проверить данные, общие с другими контейнерами" \
     collect_shared_running_containers "${IDS[@]}"
 )
 if ((${#SHARED_MOUNT_ROWS[@]} > 0)); then
   stage_hold
   for shared_row in "${SHARED_MOUNT_ROWS[@]}"; do
     IFS=$'\t' read -r _ shared_name shared_reason <<<"$shared_row"
-    warn_user "未选中的容器 ${shared_name} 正在使用相同的数据（${shared_reason}）"
+    warn_user "невыбранные контейнеры ${shared_name} Используются одни и те же данные（${shared_reason}）"
   done
 
   if ((NO_STOP == 1)); then
-    error_user "--no-stop 无法保证共享数据的一致性，已取消备份" \
-      "停止这些容器，或去掉 --no-stop 让脚本临时停止并自动恢复它们"
+    error_user "--no-stop Нельзя гарантировать согласованность общих данных，резервное копирование отменено" \
+      "остановить эти контейнеры，или убрать --no-stop Скрипт временно остановит и сам восстановит их"
     exit 1
   fi
 
   stop_shared=0
   if [[ -t 0 ]]; then
-    read -rp "是否临时停止这些容器？备份完成后会自动恢复。[Y/n] " STOP_SHARED
+    read -rp "Временно остановить эти контейнеры?？После резервного копирования — автоматическое восстановление。[Y/n] " STOP_SHARED
     STOP_SHARED=${STOP_SHARED:-Y}
     [[ "$STOP_SHARED" =~ ^[Yy]$ ]] && stop_shared=1
   elif [[ "${STOP_SHARED_MOUNTS:-0}" == "1" ]]; then
     stop_shared=1
   fi
   if ((stop_shared == 0)); then
-    error_user "未允许停止共享数据的容器，为避免备份出不一致的数据已取消" \
-      "非交互模式可设置 STOP_SHARED_MOUNTS=1 允许临时停止它们"
+    error_user "Контейнеры с общими данными, остановку которых не разрешили，Резервное копирование отменено, чтобы не получить несогласованные данные" \
+      "В неинтерактивном режиме можно задать STOP_SHARED_MOUNTS=1 Разрешить временную остановку"
     exit 1
   fi
 
@@ -10196,34 +10891,34 @@ if ((${#SHARED_MOUNT_ROWS[@]} > 0)); then
   for shared_row in "${SHARED_MOUNT_ROWS[@]}"; do
     IFS=$'\t' read -r _ shared_name _ <<<"$shared_row"
     shared_state="$(docker inspect -f '{{.State.Status}}' "$shared_name" 2>/dev/null || echo running)"
-    detail "临时停止共享数据的容器：${shared_name}"
-    # Write-ahead：在 unpause/stop 前登记原状态；信号可在任意指令后安全恢复。
+    detail "Временно остановить контейнеры с общими данными：${shared_name}"
+    # Write-ahead： в  unpause/stop зарегистрировать исходное состояние до；Сигнал можно безопасно обработать после любой команды。
     STOPPED_ON_BACKUP+=("${shared_name}"$'\t'"${shared_state}")
     [[ "$shared_state" != "paused" ]] || dm_quiet docker unpause "$shared_name" || true
     SHARED_STOP_NAMES+=("$shared_name")
   done
   if ! docker_stop_batch_verified \
-    "停止共享数据的容器（${#SHARED_STOP_NAMES[@]} 个）" "${SHARED_STOP_NAMES[@]}"; then
-    error_user "共享数据的容器没有全部停止，已取消备份" "执行 docker ps 检查这些容器的状态"
+    "Остановить контейнеры с общими данными（${#SHARED_STOP_NAMES[@]}  ）" "${SHARED_STOP_NAMES[@]}"; then
+    error_user "Не все контейнеры с общими данными остановлены，резервное копирование отменено" "выполнение docker ps Проверить состояние этих контейнеров"
     exit 1
   fi
 fi
-stage_end "${#IDS[@]} 个容器"
+stage_end "${#IDS[@]}  контейнеров"
 
 #####################################
-# 停机窗口（可选）
+# окно простоя（необязательно）
 #####################################
-stage_begin 4 7 "停机并打包数据"
+stage_begin 4 7 "остановка и упаковка данных"
 DOWNTIME_STARTED=$SECONDS
 if ((NO_STOP == 1)); then
-  warn_user "使用 --no-stop 不停机备份，数据库等有状态服务的数据可能不一致"
+  warn_user "использовать --no-stop резервное копирование без остановки，Данные stateful-служб (БД и т. п.) могут быть несогласованными"
 else
-  # 非交互运行（定时任务、nohup、管道）时 stdin 可能已关闭；read 读到 EOF
-  # 不能触发 set -e 中止，按默认的一致性停机备份继续。
+  # неинтерактивный запуск（задача по расписанию、nohup、конвейер） время  stdin возможно уже закрыто；read прочитано EOF
+  # нельзя запустить set -e прервать，Продолжить остановку по умолчанию для согласованного бэкапа。
   STOPNOW=""
   if [[ -t 0 ]]; then
     stage_hold
-    read -rp "是否临时停止所选容器以保证数据一致？完成打包后会立即恢复。[Y/n] " STOPNOW || true
+    read -rp "Временно ли останавливать выбранные контейнеры ради согласованности данных？Сразу после упаковки — восстановление。[Y/n] " STOPNOW || true
   fi
   STOPNOW=${STOPNOW:-Y}
   if [[ "$STOPNOW" =~ ^[Yy]$ ]]; then
@@ -10237,32 +10932,32 @@ else
         "$id" 2>/dev/null || echo 'false missing')"
       read -r was_running source_state <<<"$source_state_row"
       if [[ "$was_running" != "true" ]]; then
-        detail "停机 ${idx}/${total_count}：${n} 原本就已停止"
+        detail "простой ${idx}/${total_count}：${n} изначально уже остановлен"
         continue
       fi
-      detail "停机 ${idx}/${total_count}：${n}"
-      # Write-ahead：先登记再改变源容器状态，避免 TERM 落在 stop 与数组追加之间。
+      detail "простой ${idx}/${total_count}：${n}"
+      # Write-ahead：Сначала зарегистрировать, потом менять состояние исходного контейнера，чтобы избежать TERM попадает в stop между добавлением в массив。
       STOPPED_ON_BACKUP+=("${n}"$'\t'"${source_state}")
       [[ "$source_state" != "paused" ]] || dm_quiet docker unpause "$n" || true
       SOURCE_STOP_NAMES+=("$n")
     done
     DOWNTIME_STARTED=$SECONDS
     if ! docker_stop_batch_verified \
-      "停止所选容器（${#SOURCE_STOP_NAMES[@]} 个）" "${SOURCE_STOP_NAMES[@]}"; then
-      error_user "所选容器没有全部停止，为避免备份出不一致的数据已取消" "执行 docker ps 检查容器状态"
+      "остановить выбранные контейнеры（${#SOURCE_STOP_NAMES[@]}  ）" "${SOURCE_STOP_NAMES[@]}"; then
+      error_user "Не все выбранные контейнеры остановлены，Резервное копирование отменено, чтобы не получить несогласованные данные" "выполнение docker ps проверить состояние контейнера"
       exit 1
     fi
   else
-    warn_user "选择了不停机备份，数据库等有状态服务的数据可能不一致"
+    warn_user "Выбрано резервное копирование без остановки，Данные stateful-служб (БД и т. п.) могут быть несогласованными"
   fi
 fi
 
 #####################################
-# 捕获容器 writable layer
+# захват контейнера writable layer
 #####################################
-detail "检查容器可写层"
+detail "проверка RW-слоя контейнера"
 
-# 后续只需保存临时快照镜像；其父镜像层会由 docker image save 自动包含。
+# Дальше достаточно сохранить временные snapshot-образы；его родительский слой образа будет docker image save автоматически включать。
 IMGSET=()
 snapshot_total=${#IDS[@]}
 snapshot_index=0
@@ -10273,14 +10968,14 @@ for id in "${IDS[@]}"; do
   snapshot_reason="$(container_snapshot_reason "$id" "${BUNDLE}/meta/${n}.inspect.json")"
   if [[ -z "$snapshot_reason" ]]; then
     original_image="$(jq -r '.[0].Config.Image' "${BUNDLE}/meta/${n}.inspect.json")"
-    detail "可写层 ${snapshot_index}/${snapshot_total}：${n} 没有改动，沿用原镜像 ${original_image}"
+    detail "записываемый слой ${snapshot_index}/${snapshot_total}：${n} нет изменений，используется исходный образ ${original_image}"
     IMGSET["$original_image"]=1
     continue
   fi
-  detail "可写层 ${snapshot_index}/${snapshot_total}：${n} 创建快照（${snapshot_reason}）"
-  if ! run_with_activity "快照 ${n}" \
+  detail "записываемый слой ${snapshot_index}/${snapshot_total}：${n} создание снимка（${snapshot_reason}）"
+  if ! run_with_activity "снимок ${n}" \
     snapshot_container_image "$id" "${BUNDLE}/meta/${n}.inspect.json" "$snapshot_image"; then
-    BACKUP_FAILURES+=("容器可写层快照失败：$n")
+    BACKUP_FAILURES+=("Снимок writable layer контейнера не удался：$n")
     continue
   fi
   IMGSET["$snapshot_image"]=1
@@ -10291,7 +10986,7 @@ for id in "${IDS[@]}"; do
     compose_service="$(jq -r '.[0].Config.Labels["com.docker.compose.service"] // empty' <<<"$j")"
     if ! write_compose_snapshot_override \
       "${BUNDLE}/compose/${proj}/_migration_images.yml" "$compose_service" "$snapshot_image"; then
-      BACKUP_FAILURES+=("Compose 快照覆盖配置生成失败：$n")
+      BACKUP_FAILURES+=("Compose Не удалось сформировать конфигурацию со снимком：$n")
       continue
     fi
   fi
@@ -10302,9 +10997,9 @@ if ((${#BACKUP_FAILURES[@]} > 0)); then
 fi
 
 #####################################
-# 备份卷与绑定目录
+# Резервная копия volume и bind-каталогов
 #####################################
-detail "打包数据卷与挂载目录"
+detail "Упаковка volume и каталогов mount"
 declare -a MAN_VOL=()
 declare -a MAN_BIND=()
 declare -A BACKED_VOLUMES=()
@@ -10335,7 +11030,7 @@ for id in "${IDS[@]}"; do
         vname=$(jq -r '.Name' <<<"$m")
         [[ -z "${BACKED_VOLUMES[$vname]:-}" ]] || continue
         BACKED_VOLUMES["$vname"]=1
-        # 捕获卷的 driver 和 options，用于恢复时精确还原
+        # захват тома driver  и  options，Для точного восстановления при restore
         if v_inspect="$(docker volume inspect "$vname" 2>/dev/null)"; then
           v_driver="$(jq -r '.[0].Driver // "local"' <<<"$v_inspect")"
           v_opts_json="$(jq -c '.[0].Options // {}' <<<"$v_inspect")"
@@ -10343,13 +11038,13 @@ for id in "${IDS[@]}"; do
           v_driver="local"
           v_opts_json='{}'
         fi
-        detail "数据卷 ${v_idx}/${vol_count}：${n} 的 ${vname} -> ${dest}"
+        detail "том данных ${v_idx}/${vol_count}：${n}   ${vname} -> ${dest}"
         mkdir -p "${BUNDLE}/volumes"
         out="${BUNDLE}/volumes/vol_${vname}.tgz"
-        if ! run_with_progress "卷 ${vname}" "count:${out}.count" "$(volume_size_bytes "$vname")" \
+        if ! run_with_progress "том ${vname}" "count:${out}.count" "$(volume_size_bytes "$vname")" \
           archive_volume_to_gzip "$vname" "$out" "${out}.count"; then
           rm -f "${out}.count"
-          BACKUP_FAILURES+=("数据卷 ${vname} 打包失败")
+          BACKUP_FAILURES+=("том данных ${vname} сбой упаковки")
           continue
         fi
         item_bytes="$(progress_current "count:${out}.count")"
@@ -10361,42 +11056,42 @@ for id in "${IDS[@]}"; do
         ;;
       bind)
         src=$(jq -r '.Source' <<<"$m")
-        # 过滤 Docker socket 等 Unix socket 文件，防止恢复时覆盖目标服务器 daemon
+        # фильтр Docker socket  и т.д. Unix socket файл，Чтобы при restore не перезаписать целевой сервер daemon
         case "$src" in
           */docker.sock | */podman.sock | */containerd.sock)
-            detail "跳过 Docker socket 挂载：$src（新服务器会挂载自己的 Docker）"
+            detail "пропустить Docker socket монтирование：$src（На новом сервере будут свои mount Docker）"
             continue
             ;;
         esac
         b_idx=$((b_idx + 1))
         if bind_path_is_system "$src"; then
-          detail "宿主机系统路径只在新服务器重建挂载、不迁移内容：$src"
+          detail "Системные пути хоста только пересоздать mount на новом сервере、не переносить содержимое：$src"
           continue
         fi
-        # 软链接 bind 必须备份链接指向的真实数据；只打包链接本身会丢数据，
-        # 恢复端也会拒绝以链接作为绑定根。恢复时在原路径重建同一个链接。
+        # симлинк bind Обязательно бэкапить реальные данные по symlink；Упаковать только symlink — потеряете данные，
+        # На стороне восстановления тоже отклонять symlink как корень bind。При восстановлении пересоздать тот же symlink по прежнему пути。
         bind_link=""
         real_src="$(bind_resolve_source "$src")"
         if [[ "$real_src" != "$src" ]]; then
           if bind_path_is_system "$real_src"; then
-            detail "软链接指向宿主机系统路径，只在新服务器重建挂载：$src -> $real_src"
+            detail "Symlink указывает на системный путь хоста，Воссоздавать mount только на новом сервере：$src -> $real_src"
             continue
           fi
           bind_link="$src"
           src="$real_src"
-          detail "挂载路径是软链接，备份它指向的真实目录：${bind_link} -> ${src}"
+          detail "Путь mount — символьная ссылка，Резервная копия реального каталога, на который указывает ссылка：${bind_link} -> ${src}"
         fi
         [[ -z "${BACKED_BINDS[$src]:-}" ]] || continue
         BACKED_BINDS["$src"]=1
         esc="$(basename "$src" | tr -c 'A-Za-z0-9_.-' '_')"
         src_id="$(printf '%s' "$src" | cksum | awk '{print $1}')"
         out="${BUNDLE}/binds/bind_${esc}_${src_id}.tgz"
-        detail "挂载目录 ${b_idx}/${bind_count}：${n} 的 ${src} -> ${dest}"
+        detail "bind-каталог ${b_idx}/${bind_count}：${n}   ${src} -> ${dest}"
         mkdir -p "${BUNDLE}/binds"
-        if ! run_with_progress "目录 ${src}" "count:${out}.count" "$(path_size_bytes "$src")" \
+        if ! run_with_progress "каталог ${src}" "count:${out}.count" "$(path_size_bytes "$src")" \
           archive_bind_to_gzip "$src" "$out" "${out}.count"; then
           rm -f "${out}.count"
-          BACKUP_FAILURES+=("挂载目录 ${src} 打包失败")
+          BACKUP_FAILURES+=("bind-каталог ${src} сбой упаковки")
           continue
         fi
         item_bytes="$(progress_current "count:${out}.count")"
@@ -10407,7 +11102,7 @@ for id in "${IDS[@]}"; do
           '{host:$host,dest:$dest,file:$file,bytes:$bytes} + (if $link == "" then {} else {link:$link} end)')")
         ;;
       *)
-        detail "跳过不需要迁移的挂载类型：$t（$dest）"
+        detail "Пропускать типы mount, не требующие миграции：$t（$dest）"
         ;;
     esac
   done < <(jq -c '.[0].Mounts[]?' <<<"$j")
@@ -10418,27 +11113,27 @@ if ((${#BACKUP_FAILURES[@]} > 0)); then
   exit 1
 fi
 
-# 容器可写层、volume 与 bind 数据现在都已经真正归档为同一停机快照；后续
-# 镜像保存、压缩、加密和下载不再需要业务保持停止，立即恢复源端状态。
+# RW-слой контейнера、volume  и  bind Данные уже реально заархивированы в один снимок при остановке；последующий
+# сохранение образа、сжатие、Для шифрования и загрузки больше не нужна остановка бизнеса，Сразу восстановить состояние на источнике。
 SOURCE_RESTORE_EXPECTED=${#STOPPED_ON_BACKUP[@]}
 if ((SOURCE_RESTORE_EXPECTED > 0)); then
-  detail "数据快照已完成，立即恢复源服务器容器状态"
-  if ! run_with_activity "恢复源容器运行" restart_source_containers; then
+  detail "снимок данных готов，Немедленно восстановить состояние контейнеров на источнике"
+  if ! run_with_activity "восстановить работу исходного контейнера" restart_source_containers; then
     exit 1
   fi
 fi
-packed_summary="${#MAN_VOL[@]} 个卷 · ${#MAN_BIND[@]} 个目录 · $(human "${PACKED_BYTES:-0}")"
+packed_summary="${#MAN_VOL[@]}  томов · ${#MAN_BIND[@]}  каталогов · $(human "${PACKED_BYTES:-0}")"
 if ((SOURCE_RESTORE_EXPECTED > 0)); then
-  packed_summary+=" · 停机 $(format_elapsed "$((SECONDS - DOWNTIME_STARTED))")"
+  packed_summary+=" · простой $(format_elapsed "$((SECONDS - DOWNTIME_STARTED))")"
 fi
 stage_end "$packed_summary"
 
 #####################################
-# 生成独立容器 run 脚本
+# создать отдельный контейнер run скрипт
 #####################################
-stage_begin 5 7 "保存镜像"
+stage_begin 5 7 "сохранение образов"
 if ((${#IDS[@]})); then
-  detail "生成单容器恢复脚本"
+  detail "генерация скрипта восстановления одного контейнера"
   for id in "${IDS[@]}"; do
     if [[ "${CONTAINER_IS_COMPOSE[$id]}" == "1" ]]; then
       continue
@@ -10451,7 +11146,7 @@ if ((${#IDS[@]})); then
 fi
 
 #####################################
-# 保存镜像 images.tar
+# сохранение образов images.tar
 #####################################
 mapfile -t IMAGES < <(printf "%s\n" "${!IMGSET[@]}" | awk 'NF' | sort -u)
 if ((${#IMAGES[@]})); then
@@ -10459,22 +11154,22 @@ if ((${#IMAGES[@]})); then
   IMAGES_TOTAL_BYTES="$(images_total_bytes "${IMAGES[@]}")"
   if progress_docker_save "${OUT_IMG}" "$IMAGES_TOTAL_BYTES" \
     docker image save "${IMAGES[@]}"; then
-    detail "images.tar 已生成：$(human "$(progress_file_size "$OUT_IMG")")"
+    detail "images.tar сгенерировано：$(human "$(progress_file_size "$OUT_IMG")")"
     if ! cleanup_snapshot_images; then
-      detail "部分临时快照镜像暂未删除，退出清理时会自动重试"
+      detail "Часть временных snapshot-образов пока не удалена，При выходе и очистке — автоматический повтор"
     fi
   else
     rm -f "${OUT_IMG}" 2>/dev/null || true
-    fail_with_output "保存镜像失败" "$(log_tail_text)" "执行 df -h 检查磁盘空间，并确认 Docker 运行正常"
+    fail_with_output "не удалось сохранить образ" "$(log_tail_text)" "выполнение df -h проверка места на диске，и подтвердить Docker работает нормально"
     exit 1
   fi
 else
-  warn_user "没有找到需要保存的镜像，新服务器将尝试在线拉取"
+  warn_user "Не найдено образов для сохранения，Новый сервер попытается pull онлайн"
 fi
-stage_end "${#IMAGES[@]} 个镜像 · $(human "$(progress_file_size "${OUT_IMG:-/dev/null}")")"
+stage_end "${#IMAGES[@]} образ(ов) · $(human "$(progress_file_size "${OUT_IMG:-/dev/null}")")"
 
 #####################################
-# 生成 manifest.json 与 restore.sh
+# генерация manifest.json  и  restore.sh
 #####################################
 generate_manifest_and_restore() {
   declare -a MAN_PROJECTS=()
@@ -10490,7 +11185,7 @@ generate_manifest_and_restore() {
         files_json="$(json_array_from_lines "${FLS[@]}")"
       fi
     fi
-    # 解析后的单文件配置优先；否则保持原始 config_files 顺序。
+    # Приоритет у разобранного однофайлового конфига；иначе оставить исходное config_files порядок。
     local cfs="${COMPOSE_CFGS[$key]:-}"
     if [[ -f "${BUNDLE}/compose/${proj}/_resolved_config.yml" ]]; then
       if [[ -f "${BUNDLE}/compose/${proj}/_migration_images.yml" ]]; then
@@ -10518,7 +11213,7 @@ generate_manifest_and_restore() {
   done
 
   local images_json nets_json projects_json vols_json binds_json runs_json
-  # 使用正确的 bash 数组展开语法，避免空数组产生空字符串参数
+  # использовать правильный bash синтаксис раскрытия массива，Избегать пустых аргументов из пустого массива
   images_json="$(json_array_from_lines ${IMAGES[@]+"${IMAGES[@]}"})"
   runs_json="$(json_array_from_lines ${RUNS[@]+"${RUNS[@]}"})"
   mapfile -t NETWORK_FILES < <(find "${BUNDLE}/networks" -maxdepth 1 -type f -name '*.json' -print 2>/dev/null | sort || true)
@@ -10559,82 +11254,82 @@ generate_manifest_and_restore() {
   write_bundle_restore_script "${BUNDLE}/restore.sh"
 
   cat >"${BUNDLE}/README.txt" <<README
-Docker 迁移包
-生成时间：${STAMP}
+Docker пакет миграции
+время создания：${STAMP}
 
-恢复方法：
-1. 新服务器运行同一份 docker_migrate_perfect.sh，选择 2，然后粘贴下载链接；或
-2. 手动解压本包后，在包目录执行：bash restore.sh
+способ восстановления：
+1. На новом сервере та же копия docker_migrate_perfect.sh，выбор 2，Затем вставьте ссылку для загрузки； или 
+2. после ручной распаковки этого пакета，выполнять в каталоге пакета：bash restore.sh
 README
 }
 
-stage_begin 6 7 "加密打包"
+stage_begin 6 7 "зашифрованная упаковка"
 generate_manifest_and_restore
-# 迁移计划：新服务器下载前据此预检（端口、磁盘、CPU 类型等）。
+# план миграции：На новом сервере префлайт перед загрузкой по этому（порт、диск、CPU тип и т.д.）。
 if ! plan_build "$BUNDLE" "${IMAGES_TOTAL_BYTES:-0}" >"${BUNDLE}/plan.json"; then
   rm -f "${BUNDLE}/plan.json"
-  warn_user "迁移计划生成失败，新服务器将跳过迁移前预检"
+  warn_user "Не удалось сформировать план миграции，Новый сервер пропустит префлайт миграции"
 fi
-run_with_activity "计算文件校验值" generate_bundle_checksums "$BUNDLE"
+run_with_activity "вычислить контрольную сумму файла" generate_bundle_checksums "$BUNDLE"
 
 #####################################
-# 流式压缩并加密成单文件
+# Потоковое сжатие и шифрование в один файл
 #####################################
 BUNDLE_BASENAME="docker_migrate_${STAMP}_${RID}"
 SINGLE_TAR_PATH="${BUNDLE_ROOT}/${BUNDLE_BASENAME}.tar.gz"
 BUNDLE_SECRET="$(openssl rand -hex 64)" || {
-  error_user "无法生成迁移包加密密钥" "确认 openssl 可以正常运行"
+  error_user "Не удалось сгенерировать ключ шифрования пакета миграции" "подтвердите openssl может работать нормально"
   exit 1
 }
 BUNDLE_IV="$(openssl rand -hex 16)" || {
-  error_user "无法生成迁移包加密 IV" "确认 openssl 可以正常运行"
+  error_user "Не удалось зашифровать пакет миграции IV" "подтвердите openssl может работать нормально"
   exit 1
 }
 valid_hex_length "$BUNDLE_SECRET" 128 && valid_hex_length "$BUNDLE_IV" 32 || {
-  error_user "OpenSSL 返回了无效的随机密钥" "确认 openssl 可以正常运行"
+  error_user "OpenSSL Возвращён недействительный случайный ключ" "подтвердите openssl может работать нормально"
   exit 1
 }
 BUNDLE_ENCRYPTION_KEY="$(bundle_secret_encryption_key "$BUNDLE_SECRET")"
 BUNDLE_MAC_KEY="$(bundle_secret_mac_key "$BUNDLE_SECRET")"
 ENCRYPTED_TAR_PATH="${SINGLE_TAR_PATH}.enc"
 ENCRYPTED_PARTIAL_PATH="${ENCRYPTED_TAR_PATH}.partial.$$"
-# 加密包最大约等于明文目录大小（镜像层通常已压缩）。
+# Максимальный размер шифрованного пакета примерно равен размеру открытого каталога（Слои образа обычно уже сжаты）。
 bundle_plain_bytes="$(du -sk "$BUNDLE" 2>/dev/null | awk '{ printf "%.0f\n", $1 * 1024 }')"
-if ! ensure_free_space "$BUNDLE_ROOT" "${bundle_plain_bytes:-0}" "生成加密迁移包"; then
+if ! ensure_free_space "$BUNDLE_ROOT" "${bundle_plain_bytes:-0}" "создать зашифрованный пакет миграции"; then
   exit 1
 fi
 PACK_COUNT_FILE="${ENCRYPTED_PARTIAL_PATH}.count"
-if ! BUNDLE_DIGESTS="$(DM_PROGRESS_HINT="正在压缩，数据量大时需要几分钟" \
-  run_with_progress "压缩并加密" "count:${PACK_COUNT_FILE}" "${bundle_plain_bytes:-0}" \
+if ! BUNDLE_DIGESTS="$(DM_PROGRESS_HINT="идёт сжатие，При большом объёме данных — несколько минут" \
+  run_with_progress "сжать и зашифровать" "count:${PACK_COUNT_FILE}" "${bundle_plain_bytes:-0}" \
   bundle_pack_encrypt_directory \
   "$BUNDLE_ROOT" "$RID" "$ENCRYPTED_PARTIAL_PATH" \
   "$BUNDLE_ENCRYPTION_KEY" "$BUNDLE_MAC_KEY" "$BUNDLE_IV" "$PACK_COUNT_FILE")"; then
   rm -f "$PACK_COUNT_FILE"
-  fail_with_output "压缩或加密迁移包失败" "$(log_tail_text)" "执行 df -h 检查磁盘空间后重试"
+  fail_with_output "Сбой сжатия или шифрования пакета миграции" "$(log_tail_text)" "выполнение df -h проверьте место на диске и повторите"
   exit 1
 fi
 rm -f "$PACK_COUNT_FILE"
 IFS=$'\t' read -r BUNDLE_SHA256 BUNDLE_HMAC BUNDLE_DIGEST_EXTRA <<<"$BUNDLE_DIGESTS"
 if [[ -n "$BUNDLE_DIGEST_EXTRA" ]] || ! valid_sha256 "$BUNDLE_SHA256" ||
   ! valid_sha256 "$BUNDLE_HMAC"; then
-  error_user "无法生成加密迁移包的摘要"
+  error_user "Не удалось сформировать digest зашифрованного пакета миграции"
   exit 1
 fi
 if ! mv "$ENCRYPTED_PARTIAL_PATH" "$ENCRYPTED_TAR_PATH"; then
-  error_user "无法保存加密迁移包" "执行 df -h 检查磁盘空间后重试"
+  error_user "Не удалось сохранить зашифрованный пакет миграции" "выполнение df -h проверьте место на диске и повторите"
   exit 1
 fi
-# 迁移计划单独加密，与迁移包放在同一随机路径下，新服务器从同一个链接推算地址。
+# План миграции шифруется отдельно，В том же случайном каталоге, что и пакет миграции，Новый сервер вычисляет адрес из той же ссылки。
 PLAN_NAME="${BUNDLE_BASENAME}.plan"
 PLAN_PATH="${BUNDLE_ROOT}/${PLAN_NAME}"
 if [[ -f "${BUNDLE}/plan.json" ]] && ! plan_encrypt "${BUNDLE}/plan.json" "$PLAN_PATH" \
   "$BUNDLE_ENCRYPTION_KEY" "$BUNDLE_MAC_KEY" "$BUNDLE_IV"; then
   rm -f "$PLAN_PATH"
-  warn_user "迁移计划加密失败，新服务器将跳过迁移前预检"
+  warn_user "Сбой шифрования плана миграции，Новый сервер пропустит префлайт миграции"
 fi
 [[ -f "$PLAN_PATH" ]] || PLAN_PATH=""
-# 明文目录已全部进入加密包：立即删除，释放磁盘并减少明文数据停留时间。
-rm -rf "$BUNDLE" 2>/dev/null || detail "明文迁移目录暂未删除，退出时会再次清理：$BUNDLE"
+# Весь открытый каталог уже в шифрованном пакете：удалить немедленно，Освободить диск и меньше держать данные в открытом виде。
+rm -rf "$BUNDLE" 2>/dev/null || detail "Каталог миграции в открытом виде пока не удалён，При выходе — повторная очистка：$BUNDLE"
 TRANSFER_NAME="${BUNDLE_BASENAME}.tar.gz.enc"
 TRANSFER_PATH="$ENCRYPTED_TAR_PATH"
 TRANSFER_FRAGMENT="#sha256=${BUNDLE_SHA256}&enc=${BUNDLE_ENCRYPTION_SCHEME}&secret=${BUNDLE_SECRET}&iv=${BUNDLE_IV}&mac=${BUNDLE_HMAC}"
@@ -10645,200 +11340,22 @@ SOURCE_PACKAGE_READY=1
 stage_end "$(human "$(progress_file_size "$TRANSFER_PATH")")"
 
 #####################################
-# HTTP 下载服务
+# Завершение: сохранить ключи и путь, HTTP не запускать
 #####################################
-stage_begin 7 7 "启动下载服务"
-if [[ -t 0 ]]; then
-  stage_hold
-  read -rp "下载服务端口 [回车=${PORT}]： " IN_PORT || true
-  if [[ -n "${IN_PORT:-}" ]]; then
-    if [[ "$IN_PORT" =~ ^[0-9]+$ ]] && ((IN_PORT >= 1 && IN_PORT <= 65535)); then
-      NEW_PORT="$(pick_free_port "$IN_PORT")"
-      if [[ "$NEW_PORT" != "$IN_PORT" ]]; then
-        warn_user "端口 ${IN_PORT} 已被占用，改用 ${NEW_PORT}"
-      fi
-      PORT="$NEW_PORT"
-    else
-      warn_user "输入的端口无效，继续使用 ${PORT}"
-    fi
-  fi
-fi
-
-SECRET_TOKEN="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)"
-BASE_URL="$(pick_advertise_url "$PORT")"
-FINAL_URL="" # will be set below by the chosen HTTP server
-
-SHPID=""
-
-HTTP_LOG="${BUNDLE_ROOT}/http_server_${RID}.log"
-: >"$HTTP_LOG"
-log_line "下载服务日志：${HTTP_LOG}"
-cd "${BUNDLE_ROOT}" || exit 1
-
-# start_http_server: multi-fallback — python3 > busybox httpd > netcat
-TRANSFER_SIZE="$(stat -c%s "$TRANSFER_PATH" 2>/dev/null || stat -f%z "$TRANSFER_PATH" 2>/dev/null || echo 0)"
-
-if command -v python3 >/dev/null 2>&1; then
-  # --- Fallback 1: Python3 HTTP server (best — supports secret token + proper headers) ---
-  http_log_event "启动 backend=python3 port=${PORT} file=${TRANSFER_NAME} size=${TRANSFER_SIZE}"
-  python3 - "$PORT" "$SECRET_TOKEN" "$TRANSFER_NAME" "${PLAN_PATH:+$PLAN_NAME}" >>"${HTTP_LOG}" 2>&1 <<'PY' &
-import http.server
-import os
-from socketserver import ThreadingTCPServer
-import sys
-
-port = int(sys.argv[1])
-secret = sys.argv[2]
-fname = sys.argv[3]
-plan_name = sys.argv[4] if len(sys.argv) > 4 else ""
-# 同一随机路径下只提供两个文件：迁移包与迁移计划。
-allowed = {"/" + secret + "/" + fname: fname}
-if plan_name:
-    allowed["/" + secret + "/" + plan_name] = plan_name
-root = os.getcwd()
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        path = self.path.split("?", 1)[0].split("#", 1)[0]
-        name = allowed.get(path)
-        if not name:
-            self.send_response(404)
-            self.end_headers()
-            return
-        fpath = os.path.join(root, name)
-        try:
-            st = os.stat(fpath)
-        except FileNotFoundError:
-            self.send_response(404)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(st.st_size))
-        self.send_header("Content-Disposition", 'attachment; filename="' + name + '"')
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        with open(fpath, "rb") as f:
-            while True:
-                chunk = f.read(64 * 1024)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-
-    def log_message(self, format, *args):
-        message = format % args
-        message = message.replace(secret, "<token>")
-        sys.stderr.write(
-            "%s client=%s %s\n"
-            % (self.log_date_time_string(), self.client_address[0], message)
-        )
-        sys.stderr.flush()
-
-import socket
-
-
-class Server(ThreadingTCPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def server_bind(self):
-        # 同时监听 IPv4 与 IPv6，纯 IPv6 服务器也能提供下载。
-        if self.address_family == socket.AF_INET6:
-            try:
-                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            except (AttributeError, OSError):
-                pass
-        super().server_bind()
-
-
-try:
-    Server.address_family = socket.AF_INET6
-    httpd = Server(("::", port), Handler)
-except OSError:
-    Server.address_family = socket.AF_INET
-    httpd = Server(("", port), Handler)
-
-with httpd:
-    httpd.serve_forever()
-PY
-  SHPID=$!
-  FINAL_URL="${BASE_URL}/${SECRET_TOKEN}/${TRANSFER_NAME}${TRANSFER_FRAGMENT}"
-
-elif command -v busybox >/dev/null 2>&1; then
-  # --- Fallback 2: Busybox httpd (widespread on minimal/embedded systems) ---
-  # 通过子目录隔离：创建一个符号链接，只暴露 tar.gz 文件而不暴露整个 bundle_root
-  http_log_event "启动 backend=busybox-httpd port=${PORT} file=${TRANSFER_NAME} size=${TRANSFER_SIZE}"
-  BUSYBOX_WEB="${BUNDLE_ROOT}/_bb_http_serve"
-  mkdir -p "$BUSYBOX_WEB/$SECRET_TOKEN"
-  printf 'Not found\n' >"$BUSYBOX_WEB/index.html"
-  ln -sf "$TRANSFER_PATH" "$BUSYBOX_WEB/$SECRET_TOKEN/$TRANSFER_NAME"
-  [[ -z "${PLAN_PATH:-}" ]] || ln -sf "$PLAN_PATH" "$BUSYBOX_WEB/$SECRET_TOKEN/$PLAN_NAME"
-  busybox httpd -f -p "$PORT" -h "$BUSYBOX_WEB" >>"${HTTP_LOG}" 2>&1 &
-  SHPID=$!
-  FINAL_URL="${BASE_URL}/${SECRET_TOKEN}/${TRANSFER_NAME}${TRANSFER_FRAGMENT}"
-
-elif command -v nc >/dev/null 2>&1; then
-  # --- Fallback 3: Netcat one-shot HTTP (virtually universal) ---
-  http_log_event "启动 backend=netcat port=${PORT} file=${TRANSFER_NAME} size=${TRANSFER_SIZE}"
-  # Build a raw HTTP response; serve the same file for any path
-  cat >"${BUNDLE_ROOT}/nc_http_response.http" <<NCEOF
-HTTP/1.1 200 OK
-Content-Type: application/octet-stream
-Content-Length: ${TRANSFER_SIZE}
-Content-Disposition: attachment; filename="${TRANSFER_NAME}"
-Cache-Control: no-store
-X-Content-Type-Options: nosniff
-Connection: close
-
-NCEOF
-  # 兼容常见 nc/ncat/BSD 参数；若全部不支持必须退出，让启动检查报告失败，
-  # 不能留下一个空转但永远无法下载的后台进程。
-  netcat_http_serve "$PORT" "${BUNDLE_ROOT}/nc_http_response.http" \
-    "$TRANSFER_PATH" >>"${HTTP_LOG}" 2>&1 &
-  SHPID=$!
-  # nc fallback: no secret token — URL is just http://host:port/<file>
-  FINAL_URL="${BASE_URL}/${TRANSFER_NAME}${TRANSFER_FRAGMENT}"
-
-else
-  error_user "找不到可用的下载服务程序（python3、busybox httpd 或 nc）" "安装 python3 后重试"
+META_PATH="$(dm_write_package_meta "$TRANSFER_PATH" "${PLAN_PATH:-}" "$TRANSFER_FRAGMENT")" || {
+  error_user "Не удалось сохранить метаданные пакета (ключи расшифровки)" \
+    "Проверьте права на каталог $(dirname "$TRANSFER_PATH")"
   exit 1
-fi
-HTTP_WAS_STARTED=1
+}
+chmod 600 "$TRANSFER_PATH" "${META_PATH}" 2>/dev/null || true
+[[ -z "${PLAN_PATH:-}" || ! -f "${PLAN_PATH}" ]] || chmod 600 "$PLAN_PATH" 2>/dev/null || true
 
-cd "$WORKDIR"
-sleep 1
+PRESERVE_PACKAGE=1
+SOURCE_PACKAGE_READY=1
+SOURCE_TRANSFER_PUBLISHED=0
 
-if ! kill -0 "$SHPID" 2>/dev/null; then
-  HTTP_EXIT_UNEXPECTED=1
-  error_user "下载服务启动失败（端口 ${PORT}）" "换一个端口重试，或查看下方的下载服务日志"
-  print_http_diagnostics_once "$HTTP_LOG"
-  graceful_exit 1
-fi
-SOURCE_TRANSFER_PUBLISHED=1
-stage_end "端口 ${PORT}"
+dm_print_package_ready "$TRANSFER_PATH" "$META_PATH" "${PLAN_PATH:-}"
 
-if [[ -t 0 ]]; then
-  print_transfer_instructions "$FINAL_URL" interactive
-  while kill -0 "$SHPID" 2>/dev/null; do
-    if read -r -t 1 _; then
-      graceful_exit 0
-    fi
-  done
-  http_wait_rc=0
-  wait "$SHPID" || http_wait_rc=$?
-  HTTP_EXIT_UNEXPECTED=1
-  SHPID=""
-  error_user "下载服务意外停止（退出码 ${http_wait_rc}）" "查看下方的下载服务日志，然后重新运行备份"
-  print_http_diagnostics_once "$HTTP_LOG"
-  graceful_exit 1
-else
-  print_transfer_instructions "$FINAL_URL" noninteractive "$$"
-  http_wait_rc=0
-  wait "$SHPID" || http_wait_rc=$?
-  HTTP_EXIT_UNEXPECTED=1
-  SHPID=""
-  error_user "下载服务意外停止（退出码 ${http_wait_rc}）" "查看下方的下载服务日志，然后重新运行备份"
-  print_http_diagnostics_once "$HTTP_LOG"
-  graceful_exit 1
-fi
+# Успешный выход: graceful_exit восстановит контейнеры и удалит plaintext,
+# сохранив .enc/.meta/.plan (PRESERVE_PACKAGE=1).
+graceful_exit 0

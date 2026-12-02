@@ -34,7 +34,7 @@ compose_capture_rollback_metadata() {
       [[ -n "$file" ]] || continue
       [[ "$file" == /* ]] || file="${old_wdir}/${file}"
       [[ -f "$file" ]] || {
-        warn " · 新服务器上已有项目的 Compose 文件找不到（${file}），无法先备份它，已停止"
+        warn " · На новом сервере уже есть проект Compose файл не найден（${file}），нельзя сначала сделать его резервную копию，остановлен"
         return 1
       }
       config_args+=(-f "$file")
@@ -44,12 +44,12 @@ compose_capture_rollback_metadata() {
   if [[ -n "$old_wdir" ]]; then
     if ! (cd "$old_wdir" && compose_run -p "$project" "${config_args[@]}" config) \
       >"${rollback_dir}/config.yml" 2>/dev/null; then
-      warn " · 新服务器上已有的 Compose 项目 ${project} 配置无法读取，为避免损坏它，已停止"
+      warn " · Уже есть на новом сервере Compose проект ${project} конфигурацию нельзя прочитать，чтобы не повредить его，остановлен"
       return 1
     fi
   elif ! compose_run -p "$project" "${config_args[@]}" config \
     >"${rollback_dir}/config.yml" 2>/dev/null; then
-    warn " · 新服务器上已有的 Compose 项目 ${project} 找不到所在目录，无法先备份它，已停止"
+    warn " · Уже есть на новом сервере Compose проект ${project} каталог не найден，нельзя сначала сделать его резервную копию，остановлен"
     return 1
   fi
 
@@ -59,13 +59,13 @@ compose_capture_rollback_metadata() {
   for id in "${ids[@]}"; do
     service="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' "$id" 2>/dev/null || true)"
     [[ -n "$service" ]] || {
-      warn " · 新服务器上的容器 ${id} 缺少 Compose 服务名，无法备份"
+      warn " · Контейнеры на новом сервере ${id} отсутствует Compose имя сервиса，невозможно создать резервную копию"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     }
     if awk -F '\t' -v service="$service" '$1 == service { found=1 } END { exit found ? 0 : 1 }' \
       "${rollback_dir}/states.tsv"; then
-      warn " · Compose 服务存在多个副本，当前无法保证逐容器回滚：$service"
+      warn " · Compose у службы несколько реплик，Сейчас нельзя гарантировать откат по каждому контейнеру：$service"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
@@ -82,14 +82,14 @@ compose_capture_rollback_images() {
   while IFS=$'\t' read -r service state id; do
     [[ -n "$service" && -n "$id" ]] || continue
     if ! docker container inspect "$id" >/dev/null 2>&1; then
-      warn " · 备份过程中，新服务器上的 Compose 服务 ${service} 的容器不见了"
+      warn " · во время резервного копирования，на новом сервере Compose служба ${service} контейнер пропал"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
     image="docker-migrate-rollback:${id:0:12}-$$"
-    if ! run_with_activity "创建 Compose 回滚镜像：$service" \
+    if ! run_with_activity "создать Compose откат образа：$service" \
       dm_quiet docker commit "$id" "$image"; then
-      warn " · Compose 服务 ${service} 的容器没能备份"
+      warn " · Compose служба ${service} контейнер не удалось сохранить в резервной копии"
       compose_rollback_image_cleanup "$rollback_dir"
       return 1
     fi
@@ -108,7 +108,7 @@ compose_restore_existing_states() {
   while IFS=$'\t' read -r service state id; do
     [[ -n "$id" ]] || continue
     if ! docker container inspect "$id" >/dev/null 2>&1; then
-      warn " · 目标端旧 Compose 容器已不存在：$service ($id)"
+      warn " · на целевой стороне старый Compose контейнер уже не существует：$service ($id)"
       rc=1
       continue
     fi
@@ -205,7 +205,7 @@ compose_wait_services() {
         [[ -n "$id" ]] || {
           all_ready=0
           pending=$((pending + 1))
-          [[ -n "$first_pending" ]] || first_pending="$service（尚未创建）"
+          [[ -n "$first_pending" ]] || first_pending="$service（ещё не создано）"
           continue
         }
         service_found=1
@@ -213,30 +213,30 @@ compose_wait_services() {
         case "$status" in
           healthy | running) ;;
           unhealthy | exited | dead)
-            fail_reason "Compose 服务 ${service} 健康检查没有通过（当前 ${status}）" "执行 docker logs <容器名> 查看服务日志"
+            fail_reason "Compose служба ${service} healthcheck не прошёл（текущий ${status}）" "выполнение docker logs <имя контейнера> смотрите журнал службы"
             return 1
             ;;
           *)
             all_ready=0
             pending=$((pending + 1))
-            [[ -n "$first_pending" ]] || first_pending="$service（${status:-未知}）"
+            [[ -n "$first_pending" ]] || first_pending="$service（${status:-неизвестно}）"
             ;;
         esac
       done < <(compose_run "${compose_args[@]}" ps -q "$service" 2>>"${DM_LOG_FILE:-/dev/null}")
       if ((service_found == 0)); then
         all_ready=0
         pending=$((pending + 1))
-        [[ -n "$first_pending" ]] || first_pending="$service（未找到容器）"
+        [[ -n "$first_pending" ]] || first_pending="$service（контейнер не найден）"
       fi
     done
     if ((all_ready == 0)); then
       elapsed=$((SECONDS - started))
       if ((elapsed >= next_report)); then
-        log_line "[进度] Compose 服务健康检查：${services[*]} · 待就绪 ${pending} 个 · ${first_pending:-未知} · ${elapsed}/${timeout}秒"
+        log_line "[прогресс] Compose healthcheck службы：${services[*]} · ожидание готовности ${pending}   · ${first_pending:-неизвестно} · ${elapsed}/${timeout}с"
         next_report=$((elapsed + 5))
       fi
     else
-      log_line "[完成] Compose 服务健康检查：${services[*]} · $((SECONDS - started))秒"
+      log_line "[готово] Compose healthcheck службы：${services[*]} · $((SECONDS - started))с"
       return 0
     fi
     sleep 1
@@ -262,13 +262,13 @@ compose_wait_project_health() {
       case "$health" in
         healthy | none) ;;
         unhealthy)
-          fail_reason "Compose 项目 ${project} 的容器 ${id} 健康检查没有通过" "执行 docker logs ${id} 查看服务日志"
+          fail_reason "Compose проект ${project} контейнер ${id} healthcheck не прошёл" "выполнение docker logs ${id} смотрите журнал службы"
           return 1
           ;;
         *)
           all_ready=0
           pending=$((pending + 1))
-          [[ -n "$first_pending" ]] || first_pending="容器 $id（${health:-未知}）"
+          [[ -n "$first_pending" ]] || first_pending="контейнер $id（${health:-неизвестно}）"
           ;;
       esac
     done < <(docker ps -a \
@@ -276,16 +276,16 @@ compose_wait_project_health() {
     if ((found == 0)); then
       all_ready=0
       pending=1
-      first_pending="尚未找到项目容器"
+      first_pending="Контейнеры проекта ещё не найдены"
     fi
     if ((all_ready == 0)); then
       elapsed=$((SECONDS - started))
       if ((elapsed >= next_report)); then
-        log_line "[进度] Compose 项目健康检查：$project · 待就绪 ${pending} 个 · ${first_pending:-未知} · ${elapsed}/${timeout}秒"
+        log_line "[прогресс] Compose healthcheck проекта：$project · ожидание готовности ${pending}   · ${first_pending:-неизвестно} · ${elapsed}/${timeout}с"
         next_report=$((elapsed + 5))
       fi
     else
-      log_line "[完成] Compose 项目健康检查：$project · $((SECONDS - started))秒"
+      log_line "[готово] Compose healthcheck проекта：$project · $((SECONDS - started))с"
       return 0
     fi
     sleep 1
@@ -293,9 +293,9 @@ compose_wait_project_health() {
   return 1
 }
 
-# 匿名卷（没写名字、只有一串随机编号的卷）在新服务器上按原编号恢复了数据，但
-# Compose 不认识它，会给新容器另建一个空的匿名卷。把数据搬进新卷，再删掉按原
-# 编号恢复的卷；否则这些数据（例如镜像声明的数据库目录）在新服务器上就丢了。
+# анонимный том（имя не указано、Только volume со случайным номером）На новом сервере данные восстановлены с прежней нумерацией， но 
+# Compose не распознаётся，Для нового контейнера создаст пустой anonymous volume。перенести данные в новый том，затем удалить исходный
+# том, восстановленный по номеру；иначе эти данные（Например каталог БД, объявленный в образе）Уже потеряно на новом сервере。
 compose_transplant_anonymous_volumes() {
   local project="$1" meta cname src dest dst
   for meta in "${BUNDLE_DIR}"/meta/*.inspect.json; do
@@ -308,7 +308,7 @@ compose_transplant_anonymous_volumes() {
       dst="$(docker inspect "$cname" 2>/dev/null | jq -r --arg d "$dest" \
         '.[0].Mounts[]? | select(.Type == "volume" and .Destination == $d) | .Name' | head -n1)"
       [[ -n "$dst" && "$dst" != "$src" ]] || continue
-      log_line "匿名卷：${cname} 的 ${dest} 沿用迁移过来的数据"
+      log_line "анонимный том：${cname}   ${dest} Использовать перенесённые данные"
       dm_quiet docker run --rm --network none -v "${src}:/from:ro" -v "${dst}:/to" alpine:3.20 \
         sh -eu -c 'find /to -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a /from/. /to/' || return 1
       dm_quiet docker volume rm "$src" || true

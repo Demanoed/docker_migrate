@@ -5,7 +5,7 @@ transaction_prepare() {
   local -a quiesce_names=()
 
   case "$policy" in replace | skip | fail) ;; *)
-    warn "RESTORE_EXISTING 值无效：$policy（应为 replace、skip 或 fail）"
+    warn "RESTORE_EXISTING недопустимое значение：$policy（должно быть replace、skip  или  fail）"
     return 1
     ;;
   esac
@@ -36,13 +36,13 @@ transaction_prepare() {
   done < <(jq -r '.runs[]' manifest.json)
 
   if [[ "$policy" == "fail" && "$existing_targets" -gt 0 ]]; then
-    warn "新服务器上已经有同名的服务，RESTORE_EXISTING=fail 不允许替换，已停止（没有改动任何数据）。"
+    warn "На новом сервере уже есть служба с тем же именем，RESTORE_EXISTING=fail замена запрещена，остановлен（Данные не изменялись）。"
     transaction_release_lock
     trap restore_nontransaction_exit_handler EXIT
     return 1
   fi
   if [[ "$policy" == "skip" && "$has_data" == "1" && "$existing_targets" -gt 0 ]]; then
-    warn "RESTORE_EXISTING=skip 时无法判断共用的数据属于谁；迁移包里有数据卷或目录，为避免覆盖已有数据，已停止。"
+    warn "RESTORE_EXISTING=skip Нельзя определить, чьи общие данные；В пакете миграции есть volume или каталоги，Чтобы не перезаписать существующие данные，остановлен。"
     transaction_release_lock
     trap restore_nontransaction_exit_handler EXIT
     return 1
@@ -54,7 +54,7 @@ transaction_prepare() {
     elif command -v docker-compose >/dev/null 2>&1; then
       COMPOSE_IMPL="legacy"
     else
-      warn "新服务器没有安装 Docker Compose，已停止（没有改动任何数据）。"
+      warn "на новом сервере не установлено Docker Compose，остановлен（Данные не изменялись）。"
       transaction_release_lock
       trap restore_nontransaction_exit_handler EXIT
       return 1
@@ -98,9 +98,9 @@ transaction_prepare() {
         continue
       fi
       rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
-      say "备份新服务器上已有的 Compose 项目：$project"
+      say "Резервная копия того, что уже есть на новом сервере Compose проект：$project"
       if ! compose_capture_rollback_metadata "$project" "$rollback_dir"; then
-        warn " · 无法备份新服务器上已有的 Compose 项目 ${project}，已停止（它仍在正常运行）"
+        warn " · Нельзя сделать бэкап существующего на новом сервере Compose проект ${project}，остановлен（он всё ещё работает）"
         transaction_discard_prepared
         return 1
       fi
@@ -144,7 +144,7 @@ transaction_prepare() {
     SELECTED_TRANSACTION_BINDS+=("$name")
   done < <(jq -r '.binds[] | .host, (.link // empty)' manifest.json)
 
-  # restore.sh 也可在挂载 Docker socket 的工具容器中运行；绝不能把执行自身停掉。
+  # restore.sh также при монтировании Docker socket В служебном контейнере инструмента；Нельзя останавливать собственный процесс выполнения。
   if docker container inspect "$(hostname)" >/dev/null 2>&1; then
     self_container_name="$(docker inspect -f '{{.Name}}' "$(hostname)" 2>/dev/null | sed 's#^/##')"
   fi
@@ -175,12 +175,12 @@ transaction_prepare() {
     done < <(jq -c '.[0].Mounts[]?' <<<"$inspect")
     if ((matched == 1)); then
       if [[ -n "$self_container_name" && "$name" == "$self_container_name" ]]; then
-        warn " · 恢复脚本运行容器共享目标路径，保持自身运行：$name"
+        warn " · Скрипт восстановления использует общие пути контейнеров，продолжать работать：$name"
         continue
       fi
       case ",${RESTORE_IGNORE_CONTAINERS:-${DOCKER_MIGRATE_IGNORE_CONTAINERS:-}}," in
         *,"$name",*)
-          warn " · 已显式忽略共享挂载容器：$name"
+          warn " · Контейнеры с общим mount явно пропущены：$name"
           continue
           ;;
       esac
@@ -202,21 +202,21 @@ transaction_prepare() {
   if ! transaction_build_quiesce_list \
     "${RESTORE_TRANSACTION_DIR}/shared.tsv" \
     "${RESTORE_TRANSACTION_DIR}/managed_names.list" "$quiesce_list_file"; then
-    warn "无法确定需要临时停止哪些容器，已停止（没有停止服务，也没有写入数据）。"
+    warn "Нельзя заранее сказать, какие контейнеры временно остановить，остановлен（службу не останавливали，данные также не записаны）。"
     return 1
   fi
   mapfile -t quiesce_names <"$quiesce_list_file"
   for name in "${quiesce_names[@]}"; do
-    say "临时停止新服务器上的容器：$name"
+    say "Временно остановить контейнеры на новом сервере：$name"
   done
   transaction_quiesce_containers "${quiesce_names[@]}" || return 1
 
-  # 所有目标服务及共享写入者停止后再提交 writable layer，使容器快照与
-  # 随后建立的 volume/bind 数据回滚点处于同一个静默窗口。
+  # Фиксировать только после остановки всех целевых служб и совместных писателей writable layer，чтобы снимок контейнера и
+  # созданные затем volume/bind Точка отката данных в одном тихом окне。
   while IFS=$'\t' read -r project had_old; do
     [[ "$had_old" == "1" ]] || continue
     rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
-    say "保存已停止的旧 Compose 容器镜像：$project"
+    say "сохранить остановленный старый Compose образ контейнера：$project"
     compose_capture_rollback_images "$rollback_dir" || return 1
   done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
 }
@@ -228,32 +228,32 @@ transaction_commit() {
     while IFS=$'\t' read -r name state; do
       [[ -n "$name" ]] || continue
       if ! transaction_restore_container_state "$name" "$state"; then
-        warn " · 新服务已验证，但共享挂载容器无法恢复：$name"
+        warn " · новая служба проверена，Но контейнеры с общим mount восстановить нельзя：$name"
         shared_ok=0
       fi
     done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
   fi
   ((shared_ok == 1)) || return 1
 
-  # 这是不可逆提交点：新服务及数据已验证，共享写入者也已恢复。
-  # EXIT handler 始终保持不变，只用这一条赋值区分“可回滚”与“已提交”；
-  # 因此 INT/TERM 不会落入 trap 切换或两个状态变量之间的竞态窗口。
-  RESTORE_STAGE="清理还原资料"
+  # Это необратимая точка commit：Новые сервисы и данные проверены，Общие писатели тоже восстановлены。
+  # EXIT handler всегда остаётся неизменным，Различать только этим присвоением“можно откатить” и “зафиксировано”；
+  # поэтому INT/TERM не попадёт в trap Гонка между переключением и двумя переменными состояния。
+  RESTORE_STAGE="очистить восстановленные материалы"
   RESTORE_COMMIT_STARTED=1
   TRANSACTION_ACTIVE=0
-  if ! run_with_activity "提交事务：清理旧容器、镜像和数据回滚点" \
+  if ! run_with_activity "фиксация транзакции：очистка прежних контейнеров、Точка отката образа и данных" \
     transaction_cleanup_artifacts; then
-    warn "服务与数据已恢复，但部分旧回滚资料清理失败：$RESTORE_TRANSACTION_DIR"
+    warn "Сервисы и данные восстановлены，Но часть старых материалов отката не очищена：$RESTORE_TRANSACTION_DIR"
     return 1
   fi
-  if ! run_with_activity "提交事务：删除临时事务目录" \
+  if ! run_with_activity "фиксация транзакции：Удалить временный каталог транзакции" \
     rm -rf "$RESTORE_TRANSACTION_DIR"; then
-    warn "服务和数据已经恢复，但临时文件夹没能删除：$RESTORE_TRANSACTION_DIR"
+    warn "Сервисы и данные восстановлены，Но временную папку удалить не удалось：$RESTORE_TRANSACTION_DIR"
     return 1
   fi
   RESTORE_TRANSACTION_DIR=""
   export RESTORE_TRANSACTION_DIR
   transaction_release_lock
-  RESTORE_STAGE="完成"
-  say "所有服务和数据都已验证通过。"
+  RESTORE_STAGE="готово"
+  say "Все службы и данные проверены успешно。"
 }

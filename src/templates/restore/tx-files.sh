@@ -14,7 +14,7 @@ transaction_acquire_lock() {
     if ! flock -n 201 2>/dev/null; then
       exec 201>&-
       RESTORE_LOCK_METHOD=""
-      warn "另一个恢复任务正在运行，请等它结束后再试。"
+      warn "Выполняется другая задача восстановления，Дождитесь завершения и повторите。"
       return 1
     fi
     return 0
@@ -32,7 +32,7 @@ transaction_acquire_lock() {
     fi
     if ! mkdir "$RESTORE_LOCK_DIR" 2>/dev/null; then
       RESTORE_LOCK_METHOD=""
-      warn "另一个恢复任务正在运行，请等它结束后再试。"
+      warn "Выполняется другая задача восстановления，Дождитесь завершения и повторите。"
       return 1
     fi
   fi
@@ -136,7 +136,7 @@ transaction_restore_files() {
         continue
       }
       if ! root_exec cp -a "$backup" "$destination"; then
-        warn " · Compose 配置文件回滚失败：$destination"
+        warn " · Compose Сбой отката файла конфигурации：$destination"
         rc=1
       fi
     fi
@@ -150,8 +150,8 @@ transaction_normalize_path() {
   [[ "$path" == /* ]] || path="${PWD}/${path}"
   while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
 
-  # macOS realpath 没有 GNU -m。先向上寻找最近的已存在祖先，用普通
-  # realpath/readlink/pwd -P 解析 symlink，再把不存在的尾部拼回并词法归一化。
+  # macOS realpath нет GNU -m。Сначала подняться к ближайшему существующему предку，обычным способом
+  # realpath/readlink/pwd -P разбор symlink，Снова дописать несуществующий хвост и нормализовать лексически。
   probe="$path"
   while [[ ! -e "$probe" && ! -L "$probe" ]]; do
     [[ "$probe" != "/" ]] || break
@@ -177,7 +177,7 @@ transaction_normalize_path() {
       parent="$(cd -P "$parent" 2>/dev/null && pwd -P)" || return 1
       resolved="${parent}/${base}"
     else
-      # 无法可靠解析 broken symlink 时必须 fail closed，不能退回易绕过的字符串比较。
+      # нельзя надёжно разобрать broken symlink обязательно при fail closed，Нельзя откатываться к легко обходимому сравнению строк。
       return 1
     fi
   fi
@@ -213,12 +213,12 @@ transaction_internal_paths_are_safe() {
   rollback_base="${RESTORE_ROLLBACK_BASE:-${HOME:-${BUNDLE_DIR}}/.docker_migrate_rollback}"
   lock_base="${RESTORE_LOCK_BASE:-${HOME:-${BUNDLE_DIR}}/.docker_migrate_locks}"
   local -a protected_paths=(
-    "迁移包所在目录" "$BUNDLE_DIR"
-    "还原资料目录" "$rollback_base"
-    "锁文件目录" "$lock_base"
+    "каталог с пакетом миграции" "$BUNDLE_DIR"
+    "восстановить каталог материалов" "$rollback_base"
+    "каталог файлов блокировки" "$lock_base"
   )
   if [[ -n "${RESTORE_SESSION_DIR:-}" ]]; then
-    protected_paths+=("下载目录" "$RESTORE_SESSION_DIR")
+    protected_paths+=("каталог загрузки" "$RESTORE_SESSION_DIR")
   fi
 
   while IFS= read -r host; do
@@ -230,9 +230,9 @@ transaction_internal_paths_are_safe() {
       protected="${protected_paths[$((protected_i + 1))]}"
       normalized_protected="$(transaction_normalize_path "$protected")" || return 1
       if mount_paths_overlap "$normalized_host" "$normalized_protected"; then
-        warn "挂载目录 ${host} 和${label}重叠，为避免覆盖，已在改动数据前停止"
-        warn "重叠的位置：$normalized_protected"
-        warn "请把 RESTORE_BASE、RESTORE_ROLLBACK_BASE、RESTORE_LOCK_BASE 设置到这个目录之外后重试。"
+        warn "bind-каталог ${host}  и ${label}перекрытие，чтобы не перезаписать，Остановлено до изменения данных"
+        warn "перекрывающиеся позиции：$normalized_protected"
+        warn "пожалуйста, укажите RESTORE_BASE、RESTORE_ROLLBACK_BASE、RESTORE_LOCK_BASE Укажите вне этого каталога и повторите。"
         return 1
       fi
     done

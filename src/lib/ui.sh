@@ -1,7 +1,7 @@
-# 终端输出：颜色、耗时、结果摘要与帮助信息。
+# Вывод в терминал: цвета, итоги, справка.
 
 result_rule() {
-  printf '%s\n' '━━━━━━━━━━ Docker 迁移结果 ━━━━━━━━━━'
+  printf '%s\n' '━━━━━━━━━━ Результат миграции Docker ━━━━━━━━━━'
 }
 
 result_end_rule() {
@@ -16,51 +16,51 @@ print_restore_result_summary() {
   result_rule
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 恢复成功\n'
+      printf 'Результат: ✅ восстановление успешно\n'
       [[ -z "$container_line" ]] || printf '%s\n' "$container_line"
       [[ -z "$data_line" ]] || printf '%s\n' "$data_line"
-      printf '验证：完整性校验、服务启动与健康检查均已通过\n'
+      printf 'Проверки: целостность, запуск служб и healthcheck пройдены\n'
       print_stage_timings
       print_warning_summary
       ;;
     FAILED_ROLLED_BACK)
-      printf '结果：❌ 恢复失败，已安全回滚\n'
-      printf '失败阶段：%s\n' "${stage:-未知阶段}"
-      printf '新服务器：原来的服务和数据已还原\n'
+      printf 'Результат: ❌ восстановление не удалось, выполнен безопасный откат\n'
+      printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
+      printf 'Новый сервер: прежние службы и данные восстановлены\n'
       ;;
     INTERRUPTED_ROLLED_BACK)
-      printf '结果：⚠️ 恢复已中断，已安全回滚\n'
-      printf '中断阶段：%s\n' "${stage:-未知阶段}"
-      printf '新服务器：原来的服务和数据已还原\n'
+      printf 'Результат: ⚠️ восстановление прервано, выполнен безопасный откат\n'
+      printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
+      printf 'Новый сервер: прежние службы и данные восстановлены\n'
       ;;
     FAILED_ROLLBACK_INCOMPLETE | INTERRUPTED_ROLLBACK_INCOMPLETE)
       if [[ "$status" == INTERRUPTED_* ]]; then
-        printf '结果：⚠️ 恢复已中断，自动回滚未完全成功\n'
-        printf '中断阶段：%s\n' "${stage:-未知阶段}"
+        printf 'Результат: ⚠️ восстановление прервано, автооткат завершён не полностью\n'
+        printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
       else
-        printf '结果：⚠️ 恢复失败，自动回滚未完全成功\n'
-        printf '失败阶段：%s\n' "${stage:-未知阶段}"
+        printf 'Результат: ⚠️ восстановление не удалось, автооткат завершён не полностью\n'
+        printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
       fi
-      printf '重要：请勿直接启动相关容器，请根据保留的回滚资料人工处理\n'
-      [[ -z "$rollback_dir" ]] || printf '回滚资料：%s\n' "$rollback_dir"
+      printf 'Важно: не запускайте связанные контейнеры — разберите по сохранённым материалам отката\n'
+      [[ -z "$rollback_dir" ]] || printf 'Материалы отката: %s\n' "$rollback_dir"
       ;;
     FAILED_POST_COMMIT)
-      printf '结果：⚠️ 服务与数据已恢复，但提交后的清理未完成\n'
-      printf '失败阶段：%s\n' "${stage:-提交清理}"
-      [[ -z "$rollback_dir" ]] || printf '待清理资料：%s\n' "$rollback_dir"
+      printf 'Результат: ⚠️ службы и данные восстановлены, но финальная очистка не завершена\n'
+      printf 'Этап ошибки: %s\n' "${stage:-финальная очистка}"
+      [[ -z "$rollback_dir" ]] || printf 'Осталось очистить: %s\n' "$rollback_dir"
       ;;
     INTERRUPTED)
-      printf '结果：⚠️ 恢复已中断\n'
-      printf '中断阶段：%s\n' "${stage:-未知阶段}"
+      printf 'Результат: ⚠️ восстановление прервано\n'
+      printf 'Этап прерывания: %s\n' "${stage:-неизвестно}"
       ;;
     *)
-      printf '结果：❌ 恢复失败\n'
-      printf '失败阶段：%s\n' "${stage:-未知阶段}"
+      printf 'Результат: ❌ восстановление не удалось\n'
+      printf 'Этап ошибки: %s\n' "${stage:-неизвестно}"
       ;;
   esac
-  [[ -z "$cleanup_line" ]] || printf '清理：%s\n' "$cleanup_line"
-  [[ -z "$diagnostic_dir" ]] || printf '诊断目录：%s\n' "$diagnostic_dir"
-  [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+  [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+  [[ -z "$diagnostic_dir" ]] || printf 'Каталог диагностики: %s\n' "$diagnostic_dir"
+  [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
   print_decision_summary "${DM_RESTORE_DECISIONS:-}"
   if [[ "$status" != "SUCCESS" ]]; then
     print_warning_summary
@@ -77,55 +77,63 @@ print_source_result_summary() {
   result_rule
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 源端任务已安全结束\n'
-      [[ -z "$source_line" ]] || printf '源容器：%s\n' "$source_line"
-      [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+      printf 'Результат: ✅ задача на исходном сервере завершена безопасно\n'
+      [[ -z "$package_line" ]] || printf 'Пакет: %s\n' "$package_line"
+      [[ -z "$source_line" ]] || printf 'Исходные контейнеры: %s\n' "$source_line"
+      [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+      [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
       print_stage_timings
       print_warning_summary
       result_end_rule
       return 0
       ;;
-    INTERRUPTED) printf '结果：⚠️ 源端任务已中断，清理流程已执行\n' ;;
-    *) printf '结果：❌ 源端任务失败，清理流程已执行\n' ;;
+    INTERRUPTED) printf 'Результат: ⚠️ задача на исходном сервере прервана, очистка выполнена\n' ;;
+    *) printf 'Результат: ❌ задача на исходном сервере не удалась, очистка выполнена\n' ;;
   esac
-  [[ -z "$package_line" ]] || printf '迁移包：%s\n' "$package_line"
-  [[ -z "$http_line" ]] || printf 'HTTP 服务：%s\n' "$http_line"
-  [[ -z "$source_line" ]] || printf '源容器：%s\n' "$source_line"
-  [[ -z "$cleanup_line" ]] || printf '清理：%s\n' "$cleanup_line"
-  [[ -z "$elapsed" ]] || printf '耗时：%s\n' "$elapsed"
+  [[ -z "$package_line" ]] || printf 'Пакет: %s\n' "$package_line"
+  [[ -z "$http_line" ]] || printf 'HTTP-раздача: %s\n' "$http_line"
+  [[ -z "$source_line" ]] || printf 'Исходные контейнеры: %s\n' "$source_line"
+  [[ -z "$cleanup_line" ]] || printf 'Очистка: %s\n' "$cleanup_line"
+  [[ -z "$elapsed" ]] || printf 'Время: %s\n' "$elapsed"
   print_warning_summary
   print_failure_details
   result_end_rule
 }
 
-# 下载失败最常见的原因是端口没放行。只给出提示与命令，不擅自修改防火墙。
 print_firewall_hint() {
   local port="$1"
   [[ "$port" =~ ^[0-9]+$ ]] || return 0
-  printf '新服务器下载失败时，请确认旧服务器防火墙和云厂商安全组已放行 TCP %s 端口' "$port"
+  printf 'Если скачивание с нового сервера не удаётся, откройте TCP %s на исходном (firewall / security group)' "$port"
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    printf '（检测到 ufw：ufw allow %s/tcp）' "$port"
+    printf ' (обнаружен ufw: ufw allow %s/tcp)' "$port"
   elif command -v firewall-cmd >/dev/null 2>&1 &&
     [[ "$(firewall-cmd --state 2>/dev/null || true)" == "running" ]]; then
-    printf '（检测到 firewalld：firewall-cmd --add-port=%s/tcp）' "$port"
+    printf ' (обнаружен firewalld: firewall-cmd --add-port=%s/tcp)' "$port"
   fi
-  printf '。\n'
+  printf '.\n'
 }
 
 print_transfer_instructions() {
-  local url="$1" mode="${2:-interactive}" source_pid="${3:-}" port
+  local url="$1" mode="${2:-daemon}" source_pid="${3:-}" port
   port="${url#*://}"
   port="${port%%/*}"
   port="${port##*:}"
-  printf '\n%s\n' '━━━━━━━━━━ 迁移包已就绪 ━━━━━━━━━━'
-  printf '下载链接（请完整复制）：\n%s\n\n' "$url"
-  printf '使用方法：在新服务器运行同一脚本 → 选择「2) 下载备份并恢复」→ 粘贴上面的完整链接。\n'
+  printf '\n%s\n' '━━━━━━━━━━ Раздача пакета активна ━━━━━━━━━━'
+  printf 'Ссылка для скачивания (скопируйте целиком):\n%s\n\n' "$url"
+  printf 'На новом сервере: тот же скрипт → «Восстановление через сеть» → вставьте ссылку.\n'
   print_firewall_hint "$port"
-  if [[ "$mode" == "interactive" ]]; then
-    printf '新服务器恢复成功后，回到这个窗口按回车，停止传输并清理临时文件。\n'
-  else
-    printf '传输服务会一直运行；新服务器恢复完成后执行：kill -TERM %s\n' "$source_pid"
-  fi
+  case "$mode" in
+    interactive)
+      printf 'После успешного восстановления нажмите Enter в этом окне, чтобы остановить раздачу.\n'
+      ;;
+    daemon)
+      printf 'Сервер раздачи работает в фоне (PID %s).\n' "${source_pid:-?}"
+      printf 'Остановка: тот же скрипт → «Остановить сервер раздачи» (или --serve-stop).\n'
+      ;;
+    *)
+      printf 'Раздача работает, пока жив процесс %s; остановка: --serve-stop.\n' "${source_pid:-?}"
+      ;;
+  esac
   printf '%s\n' '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
 }
 
@@ -139,7 +147,8 @@ show_banner() {
  |____/ \___/ \___|_|\_\___|_|    |_|  |_|_|\__, |_|  \__,_|\__\___|
                                             |___/
  ---------------------------------------------------------------
-      🐳 一键备份 · 安全传输 · 完整恢复 | Docker 容器迁移工具
+   Резервная копия · безопасная передача · полное восстановление
+                    Миграция Docker-контейнеров
  ---------------------------------------------------------------
 BANNER
   echo -e "\033[0m"
@@ -147,33 +156,40 @@ BANNER
 
 show_help() {
   cat <<'HLP'
-用法:
+Использование:
   bash docker_migrate_perfect.sh [--backup] [--no-stop] [--include=name1,name2] [--verbose]
+  bash docker_migrate_perfect.sh --serve [путь_к_.enc|.meta]
+  bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
+  bash docker_migrate_perfect.sh --restore-offline[=PATH] [--verbose]
   bash docker_migrate_perfect.sh --diagnose
 
-  --verbose                 在屏幕上显示每一步的细节（默认只写进日志）
-  --diagnose                收集系统、Docker 与最近日志，生成可附到 issue 的诊断文件
-  --check=URL               只做迁移前预检（端口、磁盘、CPU 类型等），不下载也不修改任何东西
+  --verbose                 подробный вывод на экран (иначе детали только в журнале)
+  --backup                  создать зашифрованный пакет (без автозапуска HTTP)
+  --serve / --serve-start   запустить сервер раздачи пакета
+  --serve-stop              остановить сервер раздачи
+  --restore[=URL]           восстановление через сеть по ссылке
+  --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
+  --diagnose                собрать диагностику для issue (секреты маскируются)
+  --check=URL               только префлайт, без скачивания и изменений
 
-环境变量:
-  PORT=8080                 HTTP 端口（被占用会自动递增）
-  ADVERTISE_HOST=IP         下载链接中使用的主机名/IP
-  RESTORE_EXISTING=replace  同名容器策略：replace、skip 或 fail
-  RESTORE_KEEP=1            恢复后保留文件
-  RESTORE_CLEAN_ALL=1       恢复失败也强制删除文件
-  RESTORE_BASE=/path        自定义恢复目录
+Переменные окружения:
+  PORT=8080                 порт HTTP (при занятости берётся следующий)
+  ADVERTISE_HOST=IP         хост/IP в ссылке скачивания
+  RESTORE_EXISTING=replace  политика одноимённых контейнеров: replace|skip|fail
+  RESTORE_KEEP=1            сохранить файлы после восстановления
+  RESTORE_CLEAN_ALL=1       удалять файлы даже при ошибке восстановления
+  RESTORE_BASE=/path        каталог восстановления
+  DOCKER_MIGRATE_STATE_DIR  каталог состояния (~/.docker_migrate): last_package, serve.state
   DOCKER_MIGRATE_SNAPSHOT=auto
-                            可写层快照：auto 仅在容器内有改动时快照（默认），
-                            always 总是快照，never 不迁移容器内未挂载的改动
-  STOP_SHARED_MOUNTS=1      非交互模式下允许临时停止共享挂载的其他容器
-  DOCKER_MIGRATE_LOG_DIR    日志目录（默认 ~/docker_migrate_logs）；成功后日志自动删除，
-                            失败时保留并在结果中给出路径
-  DOCKER_MIGRATE_KEEP_LOG=1 成功后也保留日志
-  RESTORE_AUTO_RESOLVE=1    非交互模式下，预检发现的问题自动采用推荐处理（如自动换端口）
-  RESTORE_SKIP_PREFLIGHT=1  跳过迁移前预检
+                            снимок RW-слоя: auto|always|never
+  STOP_SHARED_MOUNTS=1      в неинтерактиве разрешить кратко останавливать контейнеры с общим mount
+  DOCKER_MIGRATE_LOG_DIR    каталог журналов (по умолчанию ~/docker_migrate_logs)
+  DOCKER_MIGRATE_KEEP_LOG=1 сохранять журнал даже при успехе
+  RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
+  RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 
-宿主机系统路径（如 /etc/localtime、/proc、/sys、/dev）只在新服务器重建挂载，不迁移内容。
-不带参数运行时仍使用原有交互菜单。
+Системные пути хоста (/etc/localtime, /proc, /sys, /dev) пересоздаются как mount, содержимое не переносится.
+Без аргументов показывается интерактивное меню.
 HLP
 }

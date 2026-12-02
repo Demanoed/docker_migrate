@@ -14,7 +14,7 @@ TRANSACTION_ACTIVE=0
 RESTORE_LOCK_METHOD=""
 RESTORE_LOCK_FILE=""
 RESTORE_LOCK_DIR=""
-RESTORE_STAGE="初始化"
+RESTORE_STAGE="инициализация"
 RESTORE_STARTED_AT=$SECONDS
 RESTORE_COMMIT_STARTED=0
 RESTORE_ACTIVE_DATA_LOG=""
@@ -42,52 +42,52 @@ restore_print_final_result() {
   if [[ "$status" == "SUCCESS" ]]; then
     metrics="$(collect_restore_result_metrics "$BUNDLE_DIR")"
     IFS=$'\t' read -r total running paused stopped missing volumes binds <<<"$metrics"
-    container_line="容器：${total} 个（运行 ${running} / 暂停 ${paused} / 停止 ${stopped}"
-    ((missing == 0)) || container_line+=" / 缺失 ${missing}"
+    container_line="контейнер：${total}  （работа ${running} / пауза ${paused} / остановка ${stopped}"
+    ((missing == 0)) || container_line+=" / отсутствует ${missing}"
     container_line+="）"
-    data_line="数据：${volumes} 个 volume、${binds} 个 bind 目录"
+    data_line="данные：${volumes}   volume、${binds}   bind каталог"
   fi
 
-  printf '\n%s\n' '━━━━━━━━━━ Docker 迁移结果 ━━━━━━━━━━'
+  printf '\n%s\n' '━━━━━━━━━━ Docker результат миграции ━━━━━━━━━━'
   case "$status" in
     SUCCESS)
-      printf '结果：✅ 恢复成功\n%s\n%s\n' "$container_line" "$data_line"
-      printf '验证：完整性校验、服务启动与健康检查均已通过\n'
-      printf '清理：迁移包目录保持不变（手动恢复模式）\n'
+      printf 'результат：✅ восстановление успешно\n%s\n%s\n' "$container_line" "$data_line"
+      printf 'проверка：проверка целостности、Запуск служб и healthcheck пройдены\n'
+      printf 'очистка：Каталог пакета миграции без изменений（режим ручного восстановления）\n'
       print_stage_timings
       print_warning_summary
       ;;
     FAILED_ROLLED_BACK)
-      printf '结果：❌ 恢复失败，已安全回滚\n失败阶段：%s\n' "$RESTORE_STAGE"
-      printf '新服务器：原来的服务和数据已还原\n诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'результат：❌ восстановление не удалось，выполнен безопасный откат\nэтап ошибки：%s\n' "$RESTORE_STAGE"
+      printf 'новый сервер：Исходные службы и данные восстановлены\nкаталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     INTERRUPTED_ROLLED_BACK)
-      printf '结果：⚠️ 恢复已中断，已安全回滚\n中断阶段：%s\n' "$RESTORE_STAGE"
-      printf '新服务器：原来的服务和数据已还原\n诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'результат：⚠️ восстановление прервано，выполнен безопасный откат\nэтап прерывания：%s\n' "$RESTORE_STAGE"
+      printf 'новый сервер：Исходные службы и данные восстановлены\nкаталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     FAILED_ROLLBACK_INCOMPLETE | INTERRUPTED_ROLLBACK_INCOMPLETE)
       if [[ "$status" == INTERRUPTED_* ]]; then
-        printf '结果：⚠️ 恢复已中断，自动回滚未完全成功\n中断阶段：%s\n' "$RESTORE_STAGE"
+        printf 'результат：⚠️ восстановление прервано，автооткат завершился не полностью\nэтап прерывания：%s\n' "$RESTORE_STAGE"
       else
-        printf '结果：⚠️ 恢复失败，自动回滚未完全成功\n失败阶段：%s\n' "$RESTORE_STAGE"
+        printf 'результат：⚠️ восстановление не удалось，автооткат завершился не полностью\nэтап ошибки：%s\n' "$RESTORE_STAGE"
       fi
-      printf '重要：请勿直接启动相关容器，请根据保留的回滚资料人工处理\n'
-      [[ -z "$rollback_dir" ]] || printf '回滚资料：%s\n' "$rollback_dir"
-      printf '诊断目录：%s\n' "$BUNDLE_DIR"
+      printf 'важно：Не запускайте связанные контейнеры напрямую，Разберите вручную по сохранённым материалам отката\n'
+      [[ -z "$rollback_dir" ]] || printf 'материалы отката：%s\n' "$rollback_dir"
+      printf 'каталог диагностики：%s\n' "$BUNDLE_DIR"
       ;;
     FAILED_POST_COMMIT)
-      printf '结果：⚠️ 服务与数据已恢复，但提交后的清理未完成\n'
-      printf '失败阶段：%s\n' "$RESTORE_STAGE"
-      [[ -z "$rollback_dir" ]] || printf '待清理资料：%s\n' "$rollback_dir"
+      printf 'результат：⚠️ Сервисы и данные восстановлены，Но очистка после commit не завершена\n'
+      printf 'этап ошибки：%s\n' "$RESTORE_STAGE"
+      [[ -z "$rollback_dir" ]] || printf 'осталось очистить：%s\n' "$rollback_dir"
       ;;
     INTERRUPTED)
-      printf '结果：⚠️ 恢复已中断\n中断阶段：%s\n诊断目录：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
+      printf 'результат：⚠️ восстановление прервано\nэтап прерывания：%s\nкаталог диагностики：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
       ;;
     *)
-      printf '结果：❌ 恢复失败\n失败阶段：%s\n诊断目录：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
+      printf 'результат：❌ восстановление не удалось\nэтап ошибки：%s\nкаталог диагностики：%s\n' "$RESTORE_STAGE" "$BUNDLE_DIR"
       ;;
   esac
-  printf '耗时：%s\n' "$elapsed"
+  printf 'длительность：%s\n' "$elapsed"
   print_decision_summary "${DM_RESTORE_DECISIONS:-}"
   if [[ "$status" != "SUCCESS" ]]; then
     print_warning_summary
@@ -134,15 +134,15 @@ restore_has_failures() {
   ${#FAILED_CONTAINERS[@]} > 0))
 }
 
-# 失败项写入日志；没有更具体的原因时，用失败项本身作为失败原因。
+# неудачные пункты пишутся в журнал；Если нет более конкретной причины，Сам провалившийся элемент как причина сбоя。
 print_failure_summary() {
   local items=""
   restore_has_failures || return 0
-  ((${#FAILED_VOLUMES[@]} == 0)) || items+="数据卷 ${FAILED_VOLUMES[*]}；"
-  ((${#FAILED_BINDS[@]} == 0)) || items+="挂载目录 ${FAILED_BINDS[*]}；"
-  ((${#FAILED_NETWORKS[@]} == 0)) || items+="网络 ${FAILED_NETWORKS[*]}；"
-  ((${#FAILED_PROJECTS[@]} == 0)) || items+="Compose 项目 ${FAILED_PROJECTS[*]}；"
-  ((${#FAILED_CONTAINERS[@]} == 0)) || items+="容器 ${FAILED_CONTAINERS[*]}；"
-  log_line "恢复失败的项目：${items%；}"
-  fail_reason "恢复失败：${items%；}" "查看下方日志中的最后几行了解详情"
+  ((${#FAILED_VOLUMES[@]} == 0)) || items+="том данных ${FAILED_VOLUMES[*]}；"
+  ((${#FAILED_BINDS[@]} == 0)) || items+="bind-каталог ${FAILED_BINDS[*]}；"
+  ((${#FAILED_NETWORKS[@]} == 0)) || items+="сеть ${FAILED_NETWORKS[*]}；"
+  ((${#FAILED_PROJECTS[@]} == 0)) || items+="Compose проект ${FAILED_PROJECTS[*]}；"
+  ((${#FAILED_CONTAINERS[@]} == 0)) || items+="контейнер ${FAILED_CONTAINERS[*]}；"
+  log_line "восстановить неудавшиеся проекты：${items%；}"
+  fail_reason "восстановление не удалось：${items%；}" "Подробности — в последних строках лога ниже"
 }

@@ -44,7 +44,7 @@
 
 ### Wording
 
-- Rewrite rollback and error messages in plain language and rename restore steps (检查迁移包、备份已有服务).
+- Rewrite rollback and error messages in plain language and rename restore steps (Проверка пакета миграции, Резервная копия существующих служб).
 
 ## 2.4.0
 

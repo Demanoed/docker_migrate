@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>docker_migrate — миграция Docker-контейнеров</title>
+  <style>
+    :root {
+      --bg0: #0b1220;
+      --bg1: #121a2b;
+      --ink: #e8eefc;
+      --muted: #9aa8c7;
+      --accent: #3dd6c6;
+      --accent2: #5b8cff;
+      --card: rgba(255,255,255,0.04);
+      --line: rgba(255,255,255,0.08);
+      --warn: #ffb454;
+      --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      --sans: "Segoe UI", "PT Sans", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--sans);
+      color: var(--ink);
+      background:
+        radial-gradient(1200px 600px at 10% -10%, rgba(61,214,198,0.18), transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, rgba(91,140,255,0.16), transparent 50%),
+        linear-gradient(180deg, var(--bg0), var(--bg1));
+    }
+    main {
+      width: min(920px, calc(100% - 2rem));
+      margin: 0 auto;
+      padding: 4.5rem 0 3rem;
+    }
+    .brand {
+      font-size: clamp(2.4rem, 6vw, 3.6rem);
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      margin: 0 0 0.6rem;
+    }
+    .brand span { color: var(--accent); }
+    .lead {
+      font-size: 1.15rem;
+      color: var(--muted);
+      max-width: 42rem;
+      line-height: 1.55;
+      margin: 0 0 2rem;
+    }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 1.25rem 1.35rem;
+      margin: 0 0 1.25rem;
+      backdrop-filter: blur(8px);
+    }
+    .panel h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      font-weight: 650;
+    }
+    pre {
+      margin: 0;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      border-radius: 12px;
+      background: #070b14;
+      border: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 0.92rem;
+      line-height: 1.45;
+      color: #d7e6ff;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-top: 0.9rem;
+    }
+    button, a.btn {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 0.7rem 1.1rem;
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+      text-decoration: none;
+      color: #041018;
+      background: linear-gradient(135deg, var(--accent), #7cf0c4);
+    }
+    a.btn.secondary {
+      color: var(--ink);
+      background: transparent;
+      border: 1px solid var(--line);
+    }
+    ul { margin: 0; padding-left: 1.2rem; color: var(--muted); line-height: 1.55; }
+    li { margin: 0.35rem 0; }
+    .note {
+      margin-top: 1rem;
+      color: var(--warn);
+      font-size: 0.95rem;
+    }
+    footer {
+      margin-top: 2rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    footer a { color: var(--accent2); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 class="brand">docker_<span>migrate</span></h1>
+    <p class="lead">
+      Безопасная миграция Docker-контейнеров: зашифрованный архив, раздача по сети
+      отдельным пунктом меню, восстановление по ссылке или офлайн из файла.
+    </p>
+
+    <section class="panel">
+      <h2>Быстрый запуск</h2>
+      <pre id="cmd">bash &lt;(curl -fsSL https://raw.githubusercontent.com/Demanoed/docker_migrate/master/docker_migrate_perfect.sh)</pre>
+      <div class="row">
+        <button type="button" id="copy">Скопировать команду</button>
+        <a class="btn secondary" href="https://github.com/Demanoed/docker_migrate">Репозиторий</a>
+        <a class="btn secondary" href="https://raw.githubusercontent.com/Demanoed/docker_migrate/master/docker_migrate_perfect.sh">Скрипт (raw)</a>
+      </div>
+      <p class="note">Перед запуском из curl просматривайте скрипт: он выполняется с правами вашей оболочки.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Меню</h2>
+      <ul>
+        <li>Создать резервную копию контейнеров — только пакет, без HTTP</li>
+        <li>Запустить / остановить сервер раздачи — отдельно</li>
+        <li>Восстановление через сеть — по полной ссылке с ключами</li>
+        <li>Восстановление из архива (офлайн) — путь к .enc + соседний .meta</li>
+      </ul>
+    </section>
+
+    <section class="panel">
+      <h2>Безопасность</h2>
+      <ul>
+        <li>Архив шифруется AES-256-CTR, целостность — HMAC-SHA256</li>
+        <li>Ключи только в URL-фрагменте / файле .meta с правами 0600</li>
+        <li>HTTP отдаёт лишь allowlist файлов по секретному пути; netcat-fallback отключён</li>
+        <li>После бэкапа plaintext удаляется; на диске остаётся только ciphertext</li>
+      </ul>
+    </section>
+
+    <footer>
+      Форк: <a href="https://github.com/Demanoed/docker_migrate">Demanoed/docker_migrate</a>.
+      Для GitHub Pages включите публикацию из <code>/docs</code>.
+    </footer>
+  </main>
+  <script>
+    const cmd = document.getElementById('cmd').textContent;
+    document.getElementById('copy').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(cmd);
+        document.getElementById('copy').textContent = 'Скопировано';
+      } catch (_) {
+        document.getElementById('copy').textContent = 'Выделите команду вручную';
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,42 +1,44 @@
 #!/usr/bin/env bash
-# docker_migrate_perfect.sh — Docker 容器一键迁移（源服务器使用）
+# docker_migrate_perfect.sh — миграция Docker-контейнеров (исходный сервер / восстановление)
 #
-# 依赖：bash >= 4.0（需要关联数组 declare -A 和 mapfile）
-# macOS 用户请用 Homebrew bash: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh
+# Требования: bash >= 4.0 (declare -A, mapfile)
+# macOS: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh
 #
-# 功能概要：
-# 1. 自动检测并安装依赖（docker / jq / python3 / tar / gzip / curl / openssl）
-# 2. 按“独立容器 / docker compose 容器组”展示并选择要迁移的容器
-# 3. 打包：镜像、命名卷、绑定目录、（可用的）Compose 配置
-# 4. 生成 manifest.json 和 restore.sh
-# 5. 加密迁移包后启动带安全随机路径的 HTTP 服务；退出时关闭 HTTP、重启停机容器、清理临时文件
+# Возможности:
+# 1. Автопроверка и установка зависимостей (docker / jq / python3 / tar / gzip / curl / openssl)
+# 2. Выбор контейнеров (одиночные / группы docker compose)
+# 3. Упаковка: образы, тома, bind-монтирования, Compose (если доступен)
+# 4. Генерация manifest.json и restore.sh
+# 5. Шифрует пакет, сохраняет путь к архиву и .meta с ключами; HTTP-раздача — отдельный пункт меню
 #
-# 源码：本文件由 build.sh 从 src/ 目录合并生成，修改请改 src/ 下的源码后重新运行 ./build.sh。
+# Исходники: файл собирается ./build.sh из src/; правьте модули в src/, затем пересоберите.
 #
-# 环境变量：
-# PORT=8080             默认 HTTP 端口（会询问你要不要改；被占用则向后尝试）
-# ADVERTISE_HOST=IP     下载链接里使用的域名/IP（默认自动探测）
-# RESTORE_KEEP=1        恢复后保留下载包与解压目录
-# RESTORE_CLEAN_ALL=1   恢复失败也强制清理文件
-# RESTORE_BASE=/path    新服务器恢复目录
-# RESTORE_ROLLBACK_BASE=/path 失败回滚后需保留的 Compose 配置目录（默认 ~/.docker_migrate_rollback）
-# DOCKER_MIGRATE_SNAPSHOT=auto|always|never 容器可写层快照策略（默认仅在有改动时快照）
+# Переменные окружения:
+# PORT=8080             порт HTTP-раздачи (при занятости ищется следующий)
+# ADVERTISE_HOST=IP     хост/IP в ссылке скачивания (иначе автоопределение)
+# RESTORE_KEEP=1        после восстановления сохранить скачанные файлы
+# RESTORE_CLEAN_ALL=1   при ошибке восстановления всё равно удалить файлы
+# RESTORE_BASE=/path    каталог восстановления на новом сервере
+# RESTORE_ROLLBACK_BASE=/path каталог материалов отката (по умолчанию ~/.docker_migrate_rollback)
+# DOCKER_MIGRATE_SNAPSHOT=auto|always|never политика снимка RW-слоя контейнера
+# DOCKER_MIGRATE_STATE_DIR=/path каталог состояния (last_package, serve.state), по умолчанию ~/.docker_migrate
 #
-# 参数：
-# --no-stop             不停机备份（可能不一致，数据库慎用）
-# --include=name1,name2 按容器名称精确匹配，只迁移指定容器（不使用分组菜单）
+# Параметры:
+# --no-stop             бэкап без остановки (риск рассинхрона, осторожно с БД)
+# --include=name1,name2 только указанные контейнеры
+# --serve / --serve-stop отдельно запустить/остановить раздачу
+# --restore-offline=PATH офлайн-восстановление из .enc/.meta
 
-# bash 版本检测：需要 4.0+（关联数组 / mapfile）
 if [[ -z "${BASH_VERSINFO[0]:-}" ]] || ((BASH_VERSINFO[0] < 4)); then
-  echo "[ERR] 本脚本需要 bash >= 4.0，当前版本：${BASH_VERSION:-unknown}" >&2
-  echo "[ERR] macOS 用户请用 Homebrew bash: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh" >&2
+  echo "[ERR] Нужен bash >= 4.0, сейчас: ${BASH_VERSION:-unknown}" >&2
+  echo "[ERR] На macOS: brew install bash && /usr/local/bin/bash docker_migrate_perfect.sh" >&2
   exit 1
 fi
 
 set -euo pipefail
 umask 077
 
-SCRIPT_VERSION="2.5.1"
+SCRIPT_VERSION="2.6.0"
 BUNDLE_ENCRYPTION_SCHEME="aes-256-ctr-hmac-sha256-v1"
 declare -a IDS=()
 declare -a RUNS=()
@@ -74,9 +76,13 @@ declare -a TEMP_IMAGES=()
 
 # @include lib/decisions.sh
 
+# @include lib/package_state.sh
+
 # @include backup/http.sh
 
 # @include backup/capture.sh
+
+# @include backup/serve_ctl.sh
 
 # @include templates.sh
 
@@ -96,4 +102,4 @@ declare -a TEMP_IMAGES=()
 
 # @include backup/flow/50-package.sh
 
-# @include backup/flow/60-serve.sh
+# @include backup/flow/60-finish.sh

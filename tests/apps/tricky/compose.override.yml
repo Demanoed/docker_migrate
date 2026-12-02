@@ -1,4 +1,1 @@
-services:
-  web:
-    environment:
-      APP_LAYER: override
+services:   web:     environment:       APP_LAYER: override

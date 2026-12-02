@@ -1,6 +1,6 @@
 archive_members_safe() {
-  # 只解析元数据，不访问软链接目标。完整建表后检查，避免归档通过成员顺序
-  # 或路径重名，让解压程序沿链接写出目标树。gzip 只解压扫描一次。
+  # разбирать только метаданные，Не обращаться к цели символьной ссылки。проверка после полного построения таблицы，Избежать зависимости архива от порядка элементов
+  # или совпадение путей，Распаковщик пишет дерево целей по symlink。gzip распаковать и просканировать один раз。
   python3 - "$1" "${2:-}" <<'ARCHIVE_PY'
 import gzip
 import sys
@@ -11,7 +11,7 @@ import zlib
 def archive_path(raw):
     parts = raw.split("/")
     if raw.startswith("/") or ".." in parts or "\0" in raw:
-        raise ValueError("拒绝归档中的绝对或越界成员路径：" + repr(raw))
+        raise ValueError("Отклонять абсолютные или выходящие за границы пути членов архива：" + repr(raw))
     return "/".join(part for part in parts if part not in ("", "."))
 
 
@@ -22,7 +22,7 @@ try:
     def scoped_path(raw):
         name = archive_path(raw)
         if prefix and name != prefix and not name.startswith(prefix + "/"):
-            raise ValueError("归档成员超出绑定路径：" + repr(raw))
+            raise ValueError("Элемент архива выходит за пределы bind-пути：" + repr(raw))
         return name
 
     with gzip.open(sys.argv[1], "rb") as compressed:
@@ -30,13 +30,13 @@ try:
             for member in archive:
                 name = scoped_path(member.name)
                 if member.size < 0:
-                    raise ValueError("归档成员长度不能为负数：" + repr(name))
+                    raise ValueError("Длина элемента архива не может быть отрицательной：" + repr(name))
                 if member.isdir():
                     kind, target = "dir", ""
                 elif member.issym():
-                    # 绝对、外部、悬空乃至循环软链接均可原样保存；不解引用。
+                    # абсолютный、внешний、Висячие и даже циклические symlink сохранять как есть；без разыменования ссылки。
                     if not member.linkname or "\0" in member.linkname:
-                        raise ValueError("软链接目标为空或包含空字节：" + repr(name))
+                        raise ValueError("Цель symlink пуста или содержит нулевой байт：" + repr(name))
                     kind, target = "symlink", member.linkname
                 elif member.islnk():
                     kind, target = "hardlink", scoped_path(member.linkname)
@@ -45,33 +45,33 @@ try:
                 elif member.isfifo():
                     kind, target = "fifo", ""
                 else:
-                    raise ValueError("不支持的归档成员类型（设备或稀疏格式）：" + repr(name))
+                    raise ValueError("Неподдерживаемый тип элемента архива（устройство или разрежённый формат）：" + repr(name))
                 if not name and kind != "dir":
-                    raise ValueError("归档根必须是目录")
+                    raise ValueError("Корень архива должен быть каталогом")
                 if name in members and not (kind == members[name][0] == "dir"):
-                    raise ValueError("拒绝重复或改变类型的归档成员：" + repr(name))
+                    raise ValueError("Отклонять дубликаты или членов архива с другим типом：" + repr(name))
                 members[name] = (kind, target)
-                # 仅保留安全检查所需的信息，不重复缓存完整 TarInfo 对象。
+                # Оставить только данные, нужные для проверки безопасности，не кэшировать полностью повторно TarInfo объект。
                 archive.members.clear()
-            # tar 遇到结束块即停止，但 gzip 校验码在流末尾；必须读完尾部。
-            # 同时拒绝结束块后藏有另一个归档或非零记录，消除解析器歧义。
+            # tar Остановиться на конечном блоке， но  gzip контрольная сумма в конце потока；обязательно дочитать конец。
+            # Одновременно отклонять случай, когда после конца блока скрыт ещё один tar или ненулевая запись，устранить неоднозначность парсера。
             compressed.seek(archive.offset)
             while True:
                 padding = compressed.read(1024 * 1024)
                 if not padding:
                     break
                 if padding.strip(b"\0"):
-                    raise ValueError("归档结束标记后存在额外数据")
+                    raise ValueError("После маркера конца архива есть лишние данные")
 
     for name in members:
         parent = name.rpartition("/")[0]
         while parent:
             if parent in members and members[parent][0] != "dir":
-                raise ValueError("拒绝通过链接或非目录写入：%r（父路径：%r）" % (name, parent))
+                raise ValueError("Отклонять запись через symlink или не-каталог：%r（родительский путь：%r）" % (name, parent))
             parent = parent.rpartition("/")[0]
 
-    # 硬链接会访问目标 inode，与只保存目标字符串的软链接不同。
-    # 允许内部硬链接链，但最终必须指向同一归档内的普通文件。
+    # Жёсткая ссылка обращается к цели inode，В отличие от symlink, хранящего только целевую строку。
+    # Разрешить внутренние цепочки жёстких ссылок，Но в итоге должен указывать на обычный файл внутри того же архива。
     resolved = {name for name, (kind, _) in members.items() if kind == "file"}
     for name, (kind, _) in members.items():
         if kind != "hardlink":
@@ -79,26 +79,26 @@ try:
         current, chain = name, set()
         while current not in resolved:
             if current in chain:
-                raise ValueError("拒绝循环硬链接：" + repr(name))
+                raise ValueError("отклонить циклические жёсткие ссылки：" + repr(name))
             chain.add(current)
             node = members.get(current)
             if node is None or node[0] != "hardlink":
-                raise ValueError("硬链接必须指向归档内的普通文件：%r -> %r" % (name, current))
+                raise ValueError("Hard link должен указывать на обычный файл внутри архива：%r -> %r" % (name, current))
             current = node[1]
         resolved.update(chain)
 
     if prefix and (prefix not in members or members[prefix][0] not in ("dir", "file")):
-        raise ValueError("绑定路径根必须是普通文件或目录：" + repr(prefix))
+        raise ValueError("Корень bind-пути должен быть обычным файлом или каталогом：" + repr(prefix))
 except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error) as error:
-    print("归档预检失败：%s：%s" % (sys.argv[1], error), file=sys.stderr)
+    print("префлайт архива не пройден：%s：%s" % (sys.argv[1], error), file=sys.stderr)
     sys.exit(1)
 ARCHIVE_PY
 }
 
 archive_normalized_stream() {
-  # 只用于已完成结构预检的归档。Python 与 BusyBox 对 PAX/GNU 扩展头的
-  # 优先级、size 等字段存在差异；不把原始头交给第二个解析器。用同一个
-  # tarfile 解析器生成明确的 GNU tar 流，再交给隔离容器保存权限和属主。
+  # Только для архива с завершённым структурным префлайтом。Python  и  BusyBox   PAX/GNU заголовка расширения
+  # приоритет、size поля различаются；Не отдавать исходный заголовок второму парсеру。использовать один и тот же
+  # tarfile Парсер формирует однозначный GNU tar поток，Затем изолированный контейнер сохранит права и владельца。
   python3 - "$1" <<'STREAM_PY'
 import copy
 import posixpath
@@ -116,7 +116,7 @@ try:
                 if member.islnk():
                     member.linkname = posixpath.normpath(member.linkname)
                 elif not member.issym():
-                    # BusyBox 会把带 linkname 的零字节普通文件误当硬链接。
+                    # BusyBox будет включать linkname Нулевой обычный файл ошибочно принят за hard link。
                     member.linkname = ""
                 if member.isreg():
                     member.type = tarfile.REGTYPE
@@ -127,7 +127,7 @@ try:
                     output.addfile(member)
                 source.members.clear()
 except (OSError, EOFError, ValueError, tarfile.TarError) as error:
-    print("归档读取失败：%s" % error, file=sys.stderr)
+    print("не удалось прочитать архив：%s" % error, file=sys.stderr)
     sys.exit(1)
 STREAM_PY
 }

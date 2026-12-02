@@ -1,19 +1,19 @@
-# 恢复决定：迁移前预检中用户（或 RESTORE_AUTO_RESOLVE）做出的选择，由
-# DM_RESTORE_DECISIONS 指向的 JSON 文件传给恢复脚本与单容器恢复脚本。
-# 没有这个文件时所有查询都返回“没有特别决定”，恢复按原配置进行。
+# решения восстановления：В предпроверке перед миграцией пользователь（ или  RESTORE_AUTO_RESOLVE）сделанный выбор， 
+# DM_RESTORE_DECISIONS на который указывает JSON Файл передаётся скрипту восстановления и скрипту одного контейнера。
+# Без этого файла все запросы возвращают пустой результат“нет особого решения”，Восстановление по исходной конфигурации。
 
 decisions_present() {
   [[ -n "${DM_RESTORE_DECISIONS:-}" && -s "${DM_RESTORE_DECISIONS}" ]]
 }
 
-# decision_listed 列表名 值：值是否在决定文件的某个列表里（如 skip_projects）。
+# decision_listed имя списка значение：Значение в списке, определяющем файл（например skip_projects）。
 decision_listed() {
   decisions_present || return 1
   jq -e --arg k "$1" --arg v "$2" '(.[$k] // []) | index($v) != null' \
     "$DM_RESTORE_DECISIONS" >/dev/null 2>&1
 }
 
-# 容器在某个网络中是否改为自动分配 IP（单独选择、网段改为自动或沿用已有网络时都是）。
+# Менять ли auto-assign в сети контейнера IP（выбор по отдельности、При auto-подсети или использовании существующей сети — одинаково）。
 decision_auto_ip() {
   local container="$1" network="$2"
   decisions_present || return 1
@@ -22,7 +22,7 @@ decision_auto_ip() {
     decision_listed auto_subnet "$network" || decision_listed reuse_network "$network"
 }
 
-# 端口映射的新宿主机端口；输出为空表示不再对外开放；没有调整时返回 1。
+# Новый порт хоста в port mapping；Пустой вывод — больше не снаружи；при отсутствии изменений возвращает 1。
 decision_port() {
   local container="$1" host_ip="$2" host_port="$3" container_port="$4" proto="$5"
   decisions_present || return 1

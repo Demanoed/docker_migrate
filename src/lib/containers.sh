@@ -1,4 +1,4 @@
-# 容器改名与网络重连：单容器恢复脚本与恢复事务共用，供失败时还原旧容器。
+# Переименование контейнера и переподключение сети：Скрипт одного контейнера общий с транзакцией восстановления，Для отката к старым контейнерам при сбое。
 
 rename_container_with_retry() {
   local old_name="$1" new_name="$2"
@@ -39,8 +39,8 @@ restore_container_networks() {
   done < <(jq -c 'to_entries[]?' "$metadata_file")
 }
 
-# Compose 在 com.docker.compose.project.config_files 标签里用逗号连接多个配置
-# 文件（-f a.yml -f b.yml）。没有逗号时兼容按冒号分隔的旧写法（COMPOSE_FILE）。
+# Compose  в  com.docker.compose.project.config_files В label несколько конфигов через запятую
+# файл（-f a.yml -f b.yml）。Без запятой поддерживается старый формат с двоеточием（COMPOSE_FILE）。
 compose_config_files_split() {
   local raw="$1" sep=","
   [[ -n "$raw" ]] || return 0
@@ -50,9 +50,9 @@ compose_config_files_split() {
   printf '%s\n' "${parts[@]}" | awk 'NF'
 }
 
-# 等待健康检查的最长时间：至少是 RESTORE_HEALTH_TIMEOUT（默认 60 秒），并且要
-# 够容器自己的健康检查跑完第一次。有的镜像每 60 秒才检查一次（如 Vaultwarden），
-# 固定等 60 秒会在第一次检查出结果之前就判定超时。
+# Максимальное время ожидания healthcheck：как минимум RESTORE_HEALTH_TIMEOUT（по умолчанию 60 с），и необходимо
+# Дождаться первого прохода healthcheck контейнера。у некоторых образов каждые 60 проверять раз в несколько секунд（например Vaultwarden），
+# фиксированное и т.д. 60 Секунды до первого ответа проверки будут считаться таймаутом。
 health_wait_seconds() {
   local base="${1:-60}" needed
   shift

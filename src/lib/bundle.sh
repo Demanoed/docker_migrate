@@ -1,11 +1,11 @@
-# 迁移包结构：校验清单、manifest 与归档安全检查、恢复结果统计。
+# структура пакета миграции：контрольный список проверки、manifest и проверка безопасности архива、статистика результатов восстановления。
 
 json_array_from_lines() {
   if [[ $# -eq 0 ]]; then
     echo '[]'
     return 0
   fi
-  # 过滤空行，避免空数组被序列化成 [""]。
+  # отфильтровать пустые строки，Избежать сериализации пустого массива в [""]。
   printf '%s\n' "$@" | awk 'NF' | jq -R . | jq -cs .
 }
 
@@ -18,7 +18,7 @@ generate_bundle_checksums() {
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     digest="$(sha256_file "$file")" || {
-      RED "[ERR] 系统缺少 SHA-256 工具（sha256sum/shasum/openssl）。"
+      RED "[ERR] в системе отсутствует SHA-256 утилита（sha256sum/shasum/openssl）。"
       return 1
     }
     printf '%s\t%s\n' "$digest" "$rel" >>"$manifest"
@@ -31,39 +31,39 @@ verify_bundle_checksums() {
   local expected rel file actual count=0
   local -A verified_paths=()
   [[ -f "$manifest" ]] || {
-    RED "[ERR] 迁移包缺少 checksums.sha256。"
+    RED "[ERR] в пакете миграции отсутствует checksums.sha256。"
     return 1
   }
   while IFS=$'\t' read -r expected rel; do
     [[ -n "$expected" && -n "$rel" ]] || continue
     case "$rel" in
       /* | .. | ../* | */../* | */..)
-        RED "[ERR] 校验清单含危险路径：$rel"
+        RED "[ERR] Контрольный список содержит опасные пути：$rel"
         return 1
         ;;
     esac
     file="${bundle_dir}/${rel}"
     [[ -f "$file" ]] || {
-      RED "[ERR] 迁移包缺少文件：$rel"
+      RED "[ERR] в пакете миграции отсутствует файл：$rel"
       return 1
     }
     actual="$(sha256_file "$file")" || return 1
     [[ "$actual" == "$expected" ]] || {
-      RED "[ERR] 文件完整性校验失败：$rel"
+      RED "[ERR] Проверка целостности файла не пройдена：$rel"
       return 1
     }
     verified_paths["$rel"]=1
     count=$((count + 1))
   done <"$manifest"
   ((count > 0)) || {
-    RED "[ERR] 校验清单为空。"
+    RED "[ERR] список проверки пуст。"
     return 1
   }
   while IFS= read -r -d '' file; do
     rel="${file#"${bundle_dir}/"}"
     case "$rel" in checksums.sha256 | restore.sh | .docker_migrate_rollback/*) continue ;; esac
     if [[ -z "${verified_paths["$rel"]+present}" ]]; then
-      RED "[ERR] 迁移包含未纳入校验清单的文件：$rel"
+      RED "[ERR] Миграция включает файлы вне контрольного списка：$rel"
       return 1
     fi
   done < <(find "$bundle_dir" -type f -print0)
@@ -115,15 +115,15 @@ bundle_manifest_is_safe() {
 archive_layout_is_safe() {
   local archive="$1"
   local entry
-  # 在同一次成员列表扫描中同时确认归档可读并校验路径；pipefail 会保留 tar
-  # 解压列表失败的状态，避免为了取得退出码再完整解压一遍 gzip 流。
+  # В одном проходе по списку членов архива одновременно проверить читаемость и пути；pipefail будет сохранено tar
+  # Состояние при сбое распаковки списка，Чтобы не распаковывать целиком ради кода выхода gzip поток。
   tar -tzf "$archive" 2>/dev/null |
     while IFS= read -r entry; do
       case "$entry" in
         /* | .. | ../* | */../* | */..) exit 1 ;;
       esac
     done || return 1
-  # 顶层迁移包不需要符号链接或硬链接；拒绝它们可避免解压路径绕过。
+  # Верхний пакет миграции не должен содержать symlink или hard link；Отклонение не даёт обойти путь распаковки。
   ! tar -tvzf "$archive" | awk 'substr($1,1,1) ~ /^[lh]$/ { bad=1 } END { exit bad ? 0 : 1 }'
 }
 

@@ -1,9 +1,9 @@
 #####################################
-# 依赖检测 / 安装
+# проверка зависимостей / установка
 #####################################
 log_init backup "${ORIGINAL_ARGS[@]}"
 
-# 锁与清理流程就绪前的退出：失败时保留日志并告诉用户位置。
+# Выход до готовности lock и процесса очистки：При сбое сохранить лог и сказать, где он лежит。
 backup_early_exit() {
   local rc="$1"
   trap - EXIT
@@ -11,13 +11,13 @@ backup_early_exit() {
     log_finish 1
   else
     stage_fail
-    [[ -z "${DM_LOG_FILE:-}" ]] || printf '日志：%s\n' "$DM_LOG_FILE" >&2
+    [[ -z "${DM_LOG_FILE:-}" ]] || printf 'журнал：%s\n' "$DM_LOG_FILE" >&2
   fi
   exit "$rc"
 }
 trap 'backup_early_exit $?' EXIT
 
-stage_begin 1 7 "检查环境"
+stage_begin 1 7 "проверка окружения"
 PKGMGR="$(pm_detect)"
 
 case "$PKGMGR" in
@@ -70,7 +70,7 @@ case "$PKGMGR" in
   none)
     for required_bin in curl jq tar find gzip openssl docker; do
       if ! command -v "$required_bin" >/dev/null 2>&1; then
-        error_user "缺少命令 ${required_bin}，且没有可用的包管理器" "请手动安装 ${required_bin} 后重试"
+        error_user "нет команды ${required_bin}，и нет доступного менеджера пакетов" "установите вручную ${required_bin} затем повторите"
         exit 1
       fi
     done
@@ -79,7 +79,7 @@ esac
 ensure_docker_running
 
 #####################################
-# 参数解析
+# разбор параметров
 #####################################
 NO_STOP=0
 INCLUDE_LIST=""
@@ -105,14 +105,14 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      error_user "未知参数：$1" "运行 --help 查看可用参数"
+      error_user "неизвестный параметр：$1" "работа --help посмотреть доступные параметры"
       exit 1
       ;;
   esac
 done
 
 #####################################
-# Bundle 路径与 ID
+# Bundle путь и ID
 #####################################
 DEFAULT_PORT="${PORT:-8080}"
 PORT="$(pick_free_port "$DEFAULT_PORT")"
@@ -122,10 +122,10 @@ RID="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)"
 BUNDLE_ROOT="${WORKDIR}/bundle"
 BUNDLE="${BUNDLE_ROOT}/${RID}"
 mkdir -p "${BUNDLE}"/{runs,volumes,binds,compose,meta,networks}
-detail "迁移包工作目录：${BUNDLE}"
+detail "рабочий каталог пакета миграции：${BUNDLE}"
 
 #####################################
-# 并发锁：防止同机同时运行两个实例互相干扰
+# блокировка при параллельном доступе：Чтобы два экземпляра на одной машине не мешали друг другу
 #####################################
 LOCK_BASE="${DOCKER_MIGRATE_LOCK_BASE:-${HOME:-${WORKDIR}}/.docker_migrate_locks}"
 mkdir -p "$LOCK_BASE"
@@ -137,11 +137,11 @@ if command -v flock >/dev/null 2>&1; then
   LOCK_METHOD="flock"
   exec 200>"$LOCKFILE"
   if ! flock -n 200 2>/dev/null; then
-    error_user "本机已有另一个迁移任务正在运行" "等待它结束后重试"
+    error_user "на этой машине уже идёт другая миграция" "Дождитесь завершения и повторите"
     exit 1
   fi
 elif ! mkdir "$LOCKDIR" 2>/dev/null; then
-  error_user "本机已有另一个迁移任务正在运行" "确认没有其他任务后，删除 ${LOCKDIR} 再重试"
+  error_user "на этой машине уже идёт другая миграция" "После подтверждения отсутствия других задач，удалить ${LOCKDIR} повторите снова"
   exit 1
 fi
 
@@ -155,24 +155,25 @@ SOURCE_RESTORED_COUNT=0
 HTTP_WAS_STARTED=0
 HTTP_EXIT_UNEXPECTED=0
 HTTP_DIAGNOSTICS_SHOWN=0
-HTTP_CLEANUP_STATUS="未启动"
-CLEANUP_STATUS="未执行"
+PRESERVE_PACKAGE="${PRESERVE_PACKAGE:-0}"
+HTTP_CLEANUP_STATUS="не запускался"
+CLEANUP_STATUS="не выполнено"
 
 cleanup_http() {
   if ((HTTP_WAS_STARTED == 0)); then
-    HTTP_CLEANUP_STATUS="未启动"
+    HTTP_CLEANUP_STATUS="не запускался"
     return 0
   fi
   if ((HTTP_EXIT_UNEXPECTED == 1)); then
     SHPID=""
-    HTTP_CLEANUP_STATUS="异常退出"
+    HTTP_CLEANUP_STATUS="аварийное завершение"
     return 1
   fi
   if [[ -n "${SHPID:-}" ]] && kill -0 "${SHPID}" 2>/dev/null; then
     if ! kill "${SHPID}" 2>/dev/null; then
       if kill -0 "${SHPID}" 2>/dev/null; then
         HTTP_EXIT_UNEXPECTED=1
-        HTTP_CLEANUP_STATUS="未能停止，请人工检查进程 ${SHPID}"
+        HTTP_CLEANUP_STATUS="не удалось остановить，проверьте процесс вручную ${SHPID}"
         return 1
       fi
     else
@@ -180,7 +181,7 @@ cleanup_http() {
     fi
   fi
   SHPID=""
-  HTTP_CLEANUP_STATUS="已停止"
+  HTTP_CLEANUP_STATUS="остановлен"
 }
 
 hard_clean() {
@@ -188,18 +189,27 @@ hard_clean() {
   cleanup_snapshot_images || failed=1
   [[ -z "${BUNDLE:-}" ]] || rm -rf "${BUNDLE}" 2>/dev/null || failed=1
   [[ -z "${SINGLE_TAR_PATH:-}" ]] || rm -f "${SINGLE_TAR_PATH}" 2>/dev/null || failed=1
-  [[ -z "${ENCRYPTED_TAR_PATH:-}" ]] || rm -f "${ENCRYPTED_TAR_PATH}" 2>/dev/null || failed=1
   [[ -z "${ENCRYPTED_PARTIAL_PATH:-}" ]] || rm -f "${ENCRYPTED_PARTIAL_PATH}" 2>/dev/null || failed=1
-  [[ -z "${PLAN_PATH:-}" ]] || rm -f "${PLAN_PATH}" 2>/dev/null || failed=1
+  if [[ "${PRESERVE_PACKAGE:-0}" != "1" ]]; then
+    [[ -z "${ENCRYPTED_TAR_PATH:-}" ]] || rm -f "${ENCRYPTED_TAR_PATH}" 2>/dev/null || failed=1
+    [[ -z "${PLAN_PATH:-}" ]] || rm -f "${PLAN_PATH}" 2>/dev/null || failed=1
+    if [[ -n "${ENCRYPTED_TAR_PATH:-}" ]]; then
+      rm -f "$(dm_meta_path_for_archive "$ENCRYPTED_TAR_PATH" 2>/dev/null || true)" 2>/dev/null || true
+    fi
+  fi
   [[ -z "${BUNDLE_ROOT:-}" ]] || rm -rf "${BUNDLE_ROOT}/_bb_http_serve" 2>/dev/null || failed=1
   [[ -z "${BUNDLE_ROOT:-}" ]] || rm -f "${BUNDLE_ROOT}/nc_http_response.http" 2>/dev/null || failed=1
   if [[ "$preserve_http_log" != "1" && -n "${HTTP_LOG:-}" ]]; then
     rm -f "$HTTP_LOG" 2>/dev/null || failed=1
   fi
   if ((failed == 0)); then
-    CLEANUP_STATUS="临时迁移文件已删除"
+    if [[ "${PRESERVE_PACKAGE:-0}" == "1" ]]; then
+      CLEANUP_STATUS="временные файлы удалены; зашифрованный пакет сохранён"
+    else
+      CLEANUP_STATUS="временные файлы миграции удалены"
+    fi
   else
-    CLEANUP_STATUS="部分临时文件未能删除，请人工检查"
+    CLEANUP_STATUS="часть временных файлов не удалена, проверьте вручную"
   fi
   return "$failed"
 }
@@ -214,12 +224,12 @@ restart_source_containers() {
   if ((observed_total > SOURCE_RESTORE_EXPECTED)); then
     SOURCE_RESTORE_EXPECTED=$observed_total
   fi
-  detail "恢复源服务器容器原始运行状态（共 ${#STOPPED_ON_BACKUP[@]} 个）"
+  detail "Восстановить исходное состояние контейнеров на источнике（всего ${#STOPPED_ON_BACKUP[@]}  ）"
   local ok=0 fail=0 record n original_state current_state restore_ok
   local -a remaining=()
   for record in "${STOPPED_ON_BACKUP[@]}"; do
     IFS=$'\t' read -r n original_state <<<"$record"
-    detail "恢复源容器状态：${n}（${original_state}）"
+    detail "восстановить состояние исходного контейнера：${n}（${original_state}）"
     current_state="$(docker inspect -f '{{.State.Status}}' "$n" 2>/dev/null || echo missing)"
     restore_ok=1
     case "$original_state" in
@@ -228,7 +238,7 @@ restart_source_containers() {
           case "$current_state" in
             running | restarting) ;;
             *)
-              run_with_activity "启动源容器：$n" \
+              run_with_activity "запуск контейнеров на исходном сервере：$n" \
                 dm_quiet run_with_timeout 60 docker start "$n" || restore_ok=0
               ;;
           esac
@@ -240,17 +250,17 @@ restart_source_containers() {
           running | restarting) ;;
           paused) dm_quiet docker unpause "$n" || restore_ok=0 ;;
           *)
-            run_with_activity "启动源容器：$n" \
+            run_with_activity "запуск контейнеров на исходном сервере：$n" \
               dm_quiet run_with_timeout 60 docker start "$n" || restore_ok=0
             ;;
         esac
         ;;
     esac
     if ((restore_ok == 1)); then
-      detail "源容器已恢复：${n}"
+      detail "контейнеры на исходном сервере восстановлены：${n}"
       ok=$((ok + 1))
     else
-      detail "源容器恢复失败：${n}"
+      detail "не удалось восстановить исходный контейнер：${n}"
       fail=$((fail + 1))
       remaining+=("$record")
     fi
@@ -258,11 +268,11 @@ restart_source_containers() {
   STOPPED_ON_BACKUP=("${remaining[@]}")
   SOURCE_RESTORED_COUNT=$((SOURCE_RESTORE_EXPECTED - ${#STOPPED_ON_BACKUP[@]}))
   if ((fail > 0)); then
-    error_user "有 ${fail} 个源容器未能恢复原来的运行状态" \
-      "立即执行 docker ps -a 检查，并用 docker start <容器名> 手动启动"
+    error_user " есть  ${fail} Исходных контейнеров не удалось вернуть в прежнее состояние run" \
+      "выполнить немедленно docker ps -a проверка，и использовать docker start <имя контейнера> ручной запуск"
     return 1
   fi
-  detail "源容器已恢复：${ok}/${attempted}"
+  detail "контейнеры на исходном сервере восстановлены：${ok}/${attempted}"
 }
 
 graceful_exit() {
@@ -278,10 +288,10 @@ graceful_exit() {
   if ! restart_source_containers; then
     ((rc != 0)) || rc=1
   fi
-  # 由仍待恢复的 write-ahead 记录推导结果，避免信号落在两次账本赋值之间
-  # 时出现重复计数或明明已恢复却少计数。
+  # из ещё не восстановленных write-ahead записать результат вывода，Чтобы сигнал не попал между двумя присвоениями ledger
+  # Дублирование счётчиков или меньше счётчиков при уже восстановленном состоянии。
   SOURCE_RESTORED_COUNT=$((SOURCE_RESTORE_EXPECTED - ${#STOPPED_ON_BACKUP[@]}))
-  if ! run_with_activity "清理源端临时文件与快照" hard_clean "$HTTP_EXIT_UNEXPECTED"; then
+  if ! run_with_activity "Очистить временные файлы и снимки на источнике" hard_clean "$HTTP_EXIT_UNEXPECTED"; then
     ((rc != 0)) || rc=1
   fi
   if [[ "$LOCK_METHOD" == "flock" ]]; then
@@ -290,27 +300,38 @@ graceful_exit() {
     rmdir "$LOCKDIR" 2>/dev/null || true
   fi
 
-  if ((SOURCE_TRANSFER_PUBLISHED == 1)); then
-    package_line="已生成、完成加密并提供下载"
+  if ((SOURCE_PACKAGE_READY == 1)) && [[ "${PRESERVE_PACKAGE:-0}" == "1" ]]; then
+    package_line="зашифрованный пакет сохранён（сервер раздачи не запущен）"
+  elif ((SOURCE_TRANSFER_PUBLISHED == 1)); then
+    package_line="сгенерировано、Шифрование завершено, доступна загрузка"
   elif ((SOURCE_PACKAGE_READY == 1)); then
-    package_line="已生成并完成加密，但未成功发布下载"
+    package_line="Сформировано и зашифровано，Но публикация загрузки не удалась"
   else
-    package_line="未完成"
+    package_line="не завершено"
   fi
   if ((SOURCE_RESTORE_EXPECTED == 0)); then
-    source_line="无需恢复（本次未改变源容器状态）"
+    source_line="восстановление не требуется（Состояние исходных контейнеров в этот раз не менялось）"
   elif ((SOURCE_RESTORED_COUNT == SOURCE_RESTORE_EXPECTED)); then
-    source_line="已恢复 ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}"
+    source_line="восстановлено ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}"
   else
-    source_line="恢复不完整 ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}，请立即人工检查"
+    source_line="восстановление неполное ${SOURCE_RESTORED_COUNT}/${SOURCE_RESTORE_EXPECTED}，немедленно проверьте вручную"
   fi
   final_rc="$rc"
   if ((rc == 0)) || {
     [[ "$initial_rc" == "129" || "$initial_rc" == "130" || "$initial_rc" == "143" ]] &&
-      ((SOURCE_TRANSFER_PUBLISHED == 1)) &&
+      ((SOURCE_PACKAGE_READY == 1)) &&
       ((SOURCE_RESTORED_COUNT == SOURCE_RESTORE_EXPECTED)) &&
-      [[ "$HTTP_CLEANUP_STATUS" == "已停止" ]] &&
-      [[ "$CLEANUP_STATUS" == "临时迁移文件已删除" ]]
+      {
+        [[ "${PRESERVE_PACKAGE:-0}" == "1" ]] ||
+        {
+          ((SOURCE_TRANSFER_PUBLISHED == 1)) &&
+          [[ "$HTTP_CLEANUP_STATUS" == "остановлен" ]] &&
+          {
+            [[ "$CLEANUP_STATUS" == "временные файлы миграции удалены" ]] ||
+            [[ "$CLEANUP_STATUS" == "временные файлы удалены; зашифрованный пакет сохранён" ]]
+          }
+        }
+      }
   }; then
     status="SUCCESS"
     final_rc=0
@@ -331,7 +352,7 @@ graceful_exit() {
   exit "$final_rc"
 }
 
-# 从获得锁开始，任何正常退出、错误或信号都会恢复源容器并清理临时包。
+# с момента получения блокировки，любой нормальный выход、При ошибке или сигнале восстановить исходные контейнеры и убрать временные пакеты。
 trap 'graceful_exit $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

@@ -1,8 +1,8 @@
-# 源端数据采集：共享挂载检测、卷与目录归档、停机与可写层快照。
+# сбор данных на исходной стороне：обнаружение общего монтирования、архивация томов и каталогов、Остановка и снимок writable layer。
 
 compose_env_file_refs() {
   # Best-effort fallback parser for common Compose env_file scalar/list/long syntax.
-  # 正常情况下恢复使用 `docker compose config` 生成的已解析配置。
+  # В норме восстановление использует `docker compose config` Сформированная разобранная конфигурация。
   awk '
     function trim(v) {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
@@ -61,7 +61,7 @@ collect_shared_running_containers() {
       [[ -n "$source" ]] && selected_volumes["$source"]=1
     done < <(jq -r '.[0].Mounts[]? | select(.Type == "volume") | .Name' <<<"$inspect")
     while IFS= read -r source; do
-      # 系统路径不迁移数据，共享它们的容器（如都挂载 /etc/localtime）无需停机。
+      # Системные пути — данные не переносятся，Контейнеры, которые ими пользуются（если всё смонтировано /etc/localtime）без остановки сервиса。
       if [[ -n "$source" ]] && ! bind_path_is_system "$source"; then
         selected_binds+=("$(bind_resolve_source "$source")")
       fi
@@ -102,7 +102,7 @@ collect_shared_running_containers() {
   done < <(docker ps --format '{{.ID}}\t{{.Names}}')
 }
 
-# 估算数据卷大小（字节），用于显示进度百分比；无法读取挂载点时输出 0。
+# Оценить размер volume（байт），Для отображения процента прогресса；При невозможности прочитать точку mount — вывести 0。
 volume_size_bytes() {
   local mountpoint
   mountpoint="$(docker volume inspect -f '{{.Mountpoint}}' "$1" 2>/dev/null || true)"
@@ -117,7 +117,7 @@ path_size_bytes() {
   du -sk "$1" 2>/dev/null | awk '{ printf "%.0f\n", $1 * 1024 } END { if (NR == 0) print 0 }'
 }
 
-# count_file 非空时统计打包的原始字节数，供进度显示使用。
+# count_file Если не пусто — считать исходные байты упаковки，Для отображения прогресса。
 archive_volume_to_gzip() {
   local volume="$1" output="$2" count_file="${3:-/dev/null}" rc=0
   rm -f -- "$output"
@@ -151,36 +151,36 @@ docker_stop_batch_verified() {
   local name running stop_rc=0 verify_rc=0
   (($# > 0)) || return 0
 
-  DM_PROGRESS_HINT="容器正在处理退出信号，最长等待约 10 秒后会被强制停止" \
+  DM_PROGRESS_HINT="Контейнер обрабатывает сигнал завершения，максимальное ожидание около 10 через сек. будет принудительно остановлен" \
     run_with_activity "$label" dm_quiet docker stop "$@" || stop_rc=$?
-  # Docker CLI 的聚合退出码无法指出具体失败项；以 daemon 的最终状态为准，
-  # 同时逐个确认，避免部分停止后误以为已经取得一致性快照。
+  # Docker CLI Агрегированный код выхода не указывает конкретный сбой；с помощью / по daemon За окончательное состояние брать，
+  # одновременно подтверждать по одному，Избегать ощущения, что после частичной остановки уже есть согласованный снимок。
   for name in "$@"; do
     if ! running="$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)"; then
-      log_line "停机后无法确认容器状态：$name"
+      log_line "После остановки нельзя подтвердить состояние контейнеров：$name"
       verify_rc=1
     elif [[ "$running" != "false" ]]; then
-      log_line "容器仍在运行：$name"
+      log_line "контейнер всё ещё работает：$name"
       verify_rc=1
     fi
   done
   ((verify_rc == 0)) || return 1
   if ((stop_rc != 0)); then
-    log_line "docker stop 返回异常，但已逐个确认所有目标容器停止"
+    log_line "docker stop вернулась ошибка，Но по одному подтверждено, что все целевые контейнеры остановлены"
   fi
   return 0
 }
 
-# 保存镜像到 images.tar，按镜像层总大小显示进度。
+# сохранить образ в images.tar，Прогресс по суммарному размеру слоёв образа。
 progress_docker_save() {
   local outfile="$1" total="$2"
   shift 2
-  DM_PROGRESS_HINT="镜像较大时需要几分钟，请耐心等待" \
-    run_with_progress "保存镜像" "$outfile" "$total" \
+  DM_PROGRESS_HINT="большой образ может качаться несколько минут，пожалуйста, подождите" \
+    run_with_progress "сохранение образов" "$outfile" "$total" \
     progress_capture_stdout "$outfile" dm_logged "$@"
 }
 
-# 镜像大小之和，作为 docker save 输出大小的估算值。
+# сумма размеров образов，как / в качестве docker save Оценка размера вывода。
 images_total_bytes() {
   (($# > 0)) || {
     echo 0
@@ -200,9 +200,9 @@ snapshot_container_image() {
   local -a commit_args=(docker commit)
 
   original_image="$(jq -r '.[0].Config.Image' "$metadata_file")"
-  # 这里必须读取临近 commit 的实时状态；--no-stop 模式下容器可能在元数据采集后启动。
+  # Здесь нужно читать соседние commit текущее состояние в реальном времени；--no-stop В этом режиме контейнер может стартовать после сбора метаданных。
   running="$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null || echo false)"
-  # 用户选择不停机时不偷偷暂停业务；这种模式本身已明确提示快照可能不一致。
+  # При выборе без остановки не останавливать сервисы тихо；В этом режиме уже явно предупреждают, что снимок может быть несогласованным。
   [[ "$running" != "true" ]] || commit_args+=(--pause=false)
   if ! dm_quiet "${commit_args[@]}" "$container_id" "$snapshot_image"; then
     return 1
@@ -224,8 +224,8 @@ snapshot_container_image() {
   mv "$tmp" "$metadata_file"
 }
 
-# docker diff 中是否有值得迁移的可写层改动。只列出因子项变化而被标记为
-# C 的父目录、以及运行时临时目录，都不算改动。无法判断时保守地返回“有改动”。
+# docker diff Есть ли в writable layer изменения, стоящие миграции。Перечислить только помеченные из‑за изменения подпункта
+# C родительский каталог、А также временные каталоги runtime，не считаются изменениями。При невозможности определить — вернуть консервативно“есть изменения”。
 container_writable_layer_changed() {
   local container_id="$1" diff_output
   diff_output="$(docker diff "$container_id" 2>/dev/null)" || return 0
@@ -250,10 +250,10 @@ container_writable_layer_changed() {
   ' <<<"$diff_output"
 }
 
-# 输出需要为容器创建可写层快照的原因；无需快照时输出为空。默认只在可写层
-# 确有改动、或原镜像标签已指向别的版本时快照，其余容器保留原镜像名，便于
-# 之后用 docker pull / compose pull / watchtower 正常升级。
-# DOCKER_MIGRATE_SNAPSHOT=always 恢复旧行为；never 放弃可写层改动。
+# Вывести причину, по которой для контейнера нужен снимок writable layer；Без снимка — пустой вывод。По умолчанию только writable layer
+# действительно есть изменения、Или когда тег исходного образа указывает на другую версию — снимок，Остальные контейнеры сохраняют прежние имена образов，для удобства
+# затем использовать docker pull / compose pull / watchtower обычное обновление。
+# DOCKER_MIGRATE_SNAPSHOT=always восстановить прежнее поведение；never Отказаться от изменений writable layer。
 container_snapshot_reason() {
   local container_id="$1" metadata_file="$2" mode="${DOCKER_MIGRATE_SNAPSHOT:-auto}"
   local original_image container_image_id tag_id
@@ -261,7 +261,7 @@ container_snapshot_reason() {
   container_image_id="$(jq -r '.[0].Image // empty' "$metadata_file")"
   tag_id="$(docker image inspect -f '{{.Id}}' "$original_image" 2>/dev/null || true)"
   if [[ -z "$tag_id" || "$tag_id" != "$container_image_id" ]]; then
-    printf '原镜像标签已不存在或指向其他版本\n'
+    printf 'Исходный тег образа отсутствует или указывает на другую версию\n'
     return 0
   fi
   case "$mode" in
@@ -272,7 +272,7 @@ container_snapshot_reason() {
     never) return 0 ;;
   esac
   if container_writable_layer_changed "$container_id"; then
-    printf '可写层有改动\n'
+    printf 'есть изменения в RW-слое\n'
   fi
 }
 
@@ -294,8 +294,8 @@ cleanup_snapshot_images() {
     if dm_quiet docker image rm "$image"; then
       continue
     fi
-    # rm 失败后，只有在 Docker daemon 可用且明确查不到镜像时才视为已清理；
-    # daemon/权限异常必须保留记录，供退出清理重试并反映在最终结果中。
+    # rm после сбоя，только когда Docker daemon Считать очищенным только если доступен и образ явно не найден；
+    # daemon/Аномалии прав доступа обязательно фиксировать в записи，Для повторной очистки при выходе и отражения в итоговом результате。
     if docker info >/dev/null 2>&1 &&
       ! docker image inspect "$image" >/dev/null 2>&1; then
       continue

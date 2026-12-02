@@ -1,7 +1,7 @@
 #####################################
-# 容器选择（支持 compose 分组）
+# выбор контейнера（поддержка compose группировка）
 #####################################
-stage_begin 2 7 "选择容器"
+stage_begin 2 7 "выбор контейнеров"
 if [[ -n "$INCLUDE_LIST" ]]; then
   declare -A INCLUDE_ID_BY_NAME=()
   include_container_count=0
@@ -11,29 +11,29 @@ if [[ -n "$INCLUDE_LIST" ]]; then
     include_container_count=$((include_container_count + 1))
   done < <(docker ps -a --format '{{.ID}}\t{{.Names}}')
   ((include_container_count > 0)) || {
-    error_user "本机没有任何容器（运行中或已停止）"
+    error_user "На этой машине нет контейнеров（Работает или остановлен）"
     exit 1
   }
   IFS=',' read -r -a NAMES <<<"$INCLUDE_LIST"
   for n in "${NAMES[@]}"; do
     n="$(echo "$n" | xargs)"
     [[ -z "$n" ]] && continue
-    # 一次性建立精确 name -> ID 索引，避免每个 --include 名称都重新扫描 Docker。
+    # однократно установить точное name -> ID индекс，избегать для каждого --include имена пересканировать заново Docker。
     id="${INCLUDE_ID_BY_NAME[$n]:-}"
     if [[ -n "$id" ]]; then
       IDS+=("$id")
     else
-      warn_user "未找到容器：$n"
+      warn_user "контейнер не найден：$n"
     fi
   done
   ((${#IDS[@]})) || {
-    error_user "--include 没有匹配到任何容器" "执行 docker ps -a 确认容器名称"
+    error_user "--include Ни один контейнер не найден" "выполнение docker ps -a подтвердить имя контейнера"
     exit 1
   }
 else
   mapfile -t PS_LINES < <(docker ps -a --format '{{.ID}} {{.Names}}')
   ((${#PS_LINES[@]})) || {
-    error_user "本机没有任何容器（运行中或已停止）"
+    error_user "На этой машине нет контейнеров（Работает или остановлен）"
     exit 1
   }
 
@@ -49,41 +49,41 @@ else
 
   scan_total=${#PS_LINES[@]}
   scan_index=0
-  detail "识别容器与 Compose 分组（共 ${scan_total} 个）"
+  detail "определить контейнер и Compose группировка（всего ${scan_total}  ）"
   for line in "${PS_LINES[@]}"; do
     scan_index=$((scan_index + 1))
     id="${line%% *}"
     cname="${line#* }"
     [[ -z "$cname" || "$cname" == "$id" ]] && cname="$id"
-    progress_count "识别容器" "$scan_index" "$scan_total" "$cname"
+    progress_count "идентификация контейнера" "$scan_index" "$scan_total" "$cname"
     NAME_OF_ID["$id"]="$cname"
 
     j="$(docker inspect "$id")"
     proj=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$j")
     wdir=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$j")
 
-    # 面板管理容器检测：btpanel/baota/1Panel 自身 — 标记警告
+    # Обнаружение управляющего контейнера панели：btpanel/baota/1Panel собственный — пометить предупреждением
     panel_warn=""
     img_name="$(jq -r '.[0].Config.Image // ""' <<<"$j")"
     case "$img_name" in
       *btpanel* | *baota* | *1panel* | *1Panel*)
         PANEL_CONTAINERS+=("$id")
-        panel_warn=" [⚡ 面板管理容器，迁移可能导致管理界面异常]"
+        panel_warn=" [⚡ контейнеры в панели，Миграция может нарушить работу панели управления]"
         ;;
     esac
-    # 检测挂载了面板关键路径的容器
+    # Найти контейнеры, монтирующие критичные пути панели
     mounts_json="$(jq -r '.[0].Mounts[]?.Source // empty' <<<"$j" 2>/dev/null || true)"
     case "$mounts_json" in
       *"/www/server/panel/"* | *"/opt/1panel/"*)
         if [[ -z "$panel_warn" ]]; then
           PANEL_CONTAINERS+=("$id")
-          panel_warn=" [⚡ 挂载了面板关键路径，请确认是否为管理容器]"
+          panel_warn=" [⚡ Смонтированы критичные пути панели，Подтвердите, что это управляющий контейнер]"
         fi
         ;;
     esac
     PANEL_WARN_OF["$id"]="$panel_warn"
-    # 兼容 docker-compose v1（无 working_dir label）：将 v1 的 project 容器也归入 compose 组。
-    # v1 缺少 working_dir 时，使用 compose config_files 中第一个文件的父目录作为 wdir。
+    # совместимость docker-compose v1（ нет  working_dir label）：  v1   project контейнер также относится к compose группа。
+    # v1 отсутствует working_dir  время ，использовать compose config_files Родительский каталог первого файла как wdir。
     if [[ -z "$wdir" && -n "$proj" ]]; then
       cfgs_raw=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$j")
       if [[ -n "$cfgs_raw" ]]; then
@@ -115,8 +115,8 @@ else
     fi
   done
 
-  # 关键修复：只有一个容器的 compose 项目归类为“独立容器”。
-  # 这样 danmu_api 这类单容器项目会走 docker run 恢复路径，从 inspect 还原 -p 端口。
+  # критическое исправление：только один контейнер compose проект классифицируется как“отдельный контейнер”。
+  # таким образом danmu_api Такие одноконтейнерные проекты пойдут по docker run путь восстановления， из  inspect восстановление -p порт。
   if ((${#GROUP_KEYS[@]})); then
     declare -a TRUE_GROUP_KEYS=()
     for key in "${GROUP_KEYS[@]}"; do
@@ -139,7 +139,7 @@ else
   idx=0
   stage_hold
   if ((${#STANDALONE_IDS[@]})); then
-    BLUE "独立 docker 容器："
+    BLUE "независимый docker контейнер："
     for i in "${!STANDALONE_IDS[@]}"; do
       idx=$((idx + 1))
       id="${STANDALONE_IDS[$i]}"
@@ -153,13 +153,13 @@ else
   fi
 
   if ((${#PANEL_CONTAINERS[@]})); then
-    YEL " ⚡ 提示：检测到面板管理容器（btpanel/1Panel/baota），迁移可能导致面板界面异常。"
-    YEL "    建议仅迁移业务容器，排除面板管理容器。"
+    YEL " ⚡ подсказка：Обнаружен управляющий контейнер панели（btpanel/1Panel/baota），Миграция может нарушить интерфейс панели。"
+    YEL "    Рекомендуется мигрировать только рабочие контейнеры，Исключить управляющий контейнер панели。"
     echo ""
   fi
 
   if ((${#GROUP_KEYS[@]})); then
-    BLUE "docker compose 容器组："
+    BLUE "docker compose группа контейнеров："
     for key in "${GROUP_KEYS[@]}"; do
       idx=$((idx + 1))
       label_display=""
@@ -172,15 +172,15 @@ else
   fi
 
   if ((idx == 0)); then
-    error_user "没有可迁移的容器"
+    error_user "Нет контейнеров для миграции"
     exit 1
   fi
 
   if [[ ! -t 0 ]]; then
-    error_user "非交互模式无法选择容器" "用 --include=容器名1,容器名2 指定要迁移的容器"
+    error_user "В неинтерактивном режиме нельзя выбрать контейнеры" "  --include=имя контейнера1,имя контейнера2 Указать контейнеры для миграции"
     exit 1
   fi
-  read -rp "请输入要迁移的序号 [回车=全部 / 逗号分隔，如 1,3]： " PICK
+  read -rp "Введите номера контейнеров для миграции [Enter=всё / разделение запятыми，например 1,3]： " PICK
   if [[ -z "$PICK" ]]; then
     IDS=("${STANDALONE_IDS[@]}")
     for key in "${GROUP_KEYS[@]}"; do
@@ -193,12 +193,12 @@ else
       t="$(echo "$t" | xargs)"
       [[ -z "$t" ]] && continue
       if ! [[ "$t" =~ ^[0-9]+$ ]]; then
-        warn_user "忽略无效的序号：$t"
+        warn_user "игнорировать недопустимый номер：$t"
         continue
       fi
       num="$t"
       if ((num < 1 || num > idx)); then
-        warn_user "忽略超出范围的序号：$t"
+        warn_user "Игнорировать номера вне диапазона：$t"
         continue
       fi
       kind="${MENU_KIND[$num]}"
@@ -219,16 +219,16 @@ else
       fi
     done
     ((${#IDS[@]})) || {
-      error_user "没有选择任何容器"
+      error_user "Не выбран ни один контейнер"
       exit 1
     }
   fi
 fi
 
 #####################################
-# 自动纳入被依附的容器
+# Автоматически включить зависимые контейнеры
 #####################################
-# --network/--pid/--ipc container:X 的容器离开 X 无法启动，自动把 X 一并迁移。
+# --network/--pid/--ipc container:X контейнер покидает X не удалось запустить，автоматически X мигрировать вместе。
 dependency_added=1
 while ((dependency_added == 1)); do
   dependency_added=0
@@ -238,7 +238,7 @@ while ((dependency_added == 1)); do
       dep_ref="${dep_mode#container:}"
       dep_id="$(docker inspect -f '{{.Id}}' "$dep_ref" 2>/dev/null || true)"
       if [[ -z "$dep_id" ]]; then
-        BACKUP_FAILURES+=("容器 ${id} 依附的容器 ${dep_ref:0:12} 不存在")
+        BACKUP_FAILURES+=("контейнер ${id} зависимый контейнер ${dep_ref:0:12} не существует")
         continue
       fi
       dep_selected=0
@@ -247,7 +247,7 @@ while ((dependency_added == 1)); do
       done
       ((dep_selected == 0)) || continue
       dep_name="$(docker inspect -f '{{.Name}}' "$dep_id" 2>/dev/null | sed 's#^/##')"
-      warn_user "自动加入被依附的容器 ${dep_name:-${dep_id:0:12}}（选中的容器要借用它的网络，必须一起迁移）"
+      warn_user "Автоматически добавить зависимые контейнеры ${dep_name:-${dep_id:0:12}}（Выбранные контейнеры используют её сеть，нужно мигрировать вместе）"
       IDS+=("${dep_id:0:12}")
       dependency_added=1
     done < <(docker inspect -f '{{.HostConfig.NetworkMode}}
@@ -258,4 +258,4 @@ while ((dependency_added == 1)); do
 done
 
 # shellcheck disable=SC2154
-stage_end "${#IDS[@]} 个容器"
+stage_end "${#IDS[@]}  контейнеров"

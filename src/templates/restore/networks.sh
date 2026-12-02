@@ -5,8 +5,8 @@ compose_networks_from_meta_all() {
     [[ -f "$f" ]] || continue
     proj="$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' "$f" 2>/dev/null || true)"
     [[ -n "$proj" ]] || continue
-    # 只有 manifest.projects 中实际按 Compose 恢复的项目才跳过 [E]；单容器
-    # Compose 会按独立容器恢复，其自定义网络仍必须在 [E] 精确创建。
+    # только manifest.projects фактически по Compose Пропуск только для восстановленного проекта [E]；один контейнер
+    # Compose Восстановление как отдельные контейнеры，Его пользовательская сеть по-прежнему обязательна [E] точное создание。
     jq -e --arg project "$proj" 'any(.projects[]?; .name == $project)' \
       "${BUNDLE_DIR}/manifest.json" >/dev/null 2>&1 || continue
     jq -r '.[0].NetworkSettings.Networks | keys[]?' "$f" 2>/dev/null || true
@@ -34,13 +34,13 @@ compose_cleanup_conflicting_network() {
   local proj_label net_label
   proj_label="$(docker network inspect -f '{{ index .Labels "com.docker.compose.project" }}' "$network_name" 2>/dev/null || true)"
   net_label="$(docker network inspect -f '{{ index .Labels "com.docker.compose.network" }}' "$network_name" 2>/dev/null || true)"
-  # 仅当网络属于当前项目（有 project label 且匹配）时才允许删除
-  # 空 proj_label 表示非 compose 网络（手动创建或外部共享），跳过删除
+  # Только если сеть относится к текущему проекту（ есть  project label и совпадать）удаление разрешено только когда
+  # пусто proj_label означает не- compose сеть（Создать вручную или внешний общий доступ），пропустить удаление
   if [[ -n "$proj_label" && -n "$net_label" && "$proj_label" == "$project" ]]; then
     if dm_quiet docker network rm "$network_name"; then
-      log_line "已清理旧网络：$network_name"
+      log_line "старая сеть очищена：$network_name"
     else
-      warn " · 无法清理网络：$network_name（可能仍被占用）"
+      warn " · не удаётся очистить сеть：$network_name（возможно всё ещё занято）"
     fi
   fi
 }
@@ -90,17 +90,17 @@ compose_prepare_networks() {
           "${BUNDLE_DIR}/manifest.json" | head -n1)"
         if [[ -n "$network_row" ]]; then
           if ! docker network inspect "$net" >/dev/null 2>&1; then
-            warn " · 检测到外部网络缺失，按迁移记录创建：$net"
+            warn " · Обнаружено отсутствие внешней сети，создать по записям миграции：$net"
           fi
           create_network_from_record "$network_row" || {
-            warn " · 外部网络无法按迁移记录准备：$net"
+            warn " · Внешнюю сеть нельзя подготовить по записям миграции：$net"
             return 1
           }
         elif ! docker network inspect "$net" >/dev/null 2>&1; then
-          warn " · 外部网络缺失且迁移包没有其配置，拒绝创建默认错误网络：$net"
+          warn " · Внешняя сеть отсутствует и в пакете нет её конфигурации，Отказ создавать сеть по умолчанию с ошибкой：$net"
           return 1
         else
-          warn " · 迁移包里没有网络 ${net} 的设置，沿用新服务器上已有的这个网络"
+          warn " · В пакете миграции нет сетей ${net} настройки，Использовать уже существующую сеть на новом сервере"
         fi
         ;;
       false)
@@ -132,9 +132,9 @@ create_network_from_record() {
   name="$(jq -r '.name' <<<"$row")"
   driver="$(jq -r '.driver // "bridge"' <<<"$row")"
   [[ -n "$name" && "$name" != "null" ]] || return 1
-  # 迁移前预检中选择了沿用新服务器上已有的同名网络。
+  # На префлайте выбрано использовать уже существующую на новом сервере сеть с тем же именем。
   if decision_listed reuse_network "$name" && docker network inspect "$name" >/dev/null 2>&1; then
-    log_line "按预检时的选择沿用已有网络：$name"
+    log_line "По выбору префлайта — использовать существующую сеть：$name"
     return 0
   fi
 
@@ -165,13 +165,13 @@ create_network_from_record() {
       }
     }')"
     if [[ "$actual_core" != "$desired_core" ]]; then
-      warn " 已存在同名但配置不同的网络：$name；为避免断开其他容器，不自动删除。"
+      warn " Уже есть сеть с тем же именем, но другой конфигурацией：$name；Чтобы не отключить другие контейнеры，не удалять автоматически。"
       return 1
     fi
     desired_labels="$(jq -cS '.labels // {}' <<<"$row")"
     actual_labels="$(docker network inspect "$name" | jq -cS '.[0].Labels // {}')"
     if [[ "$actual_labels" != "$desired_labels" ]]; then
-      warn " 网络 ${name} 已存在，只是标签和旧服务器不同，直接沿用，不做修改"
+      warn " сеть ${name} уже существует，Отличаются только метки и старый сервер，использовать напрямую，без изменений"
     fi
     return 0
   fi
@@ -192,7 +192,7 @@ create_network_from_record() {
 
   while IFS= read -r cfg; do
     [[ -n "$cfg" ]] || continue
-    # 迁移前预检中选择了让 Docker 自动选择网段。
+    # В предпроверке перед миграцией выбрано Docker автовыбор подсети。
     decision_listed auto_subnet "$name" && break
     subnet="$(jq -r '.Subnet // empty' <<<"$cfg")"
     ip_range="$(jq -r '.IPRange // empty' <<<"$cfg")"

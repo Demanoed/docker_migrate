@@ -3,10 +3,12 @@ if [[ "${DOCKER_MIGRATE_LIB_ONLY:-0}" == "1" ]]; then
 fi
 
 #####################################
-# 模式选择：1) 备份并传输 2) 下载并恢复
+# Выбор режима
 #####################################
 REQUESTED_MODE=""
 RESTORE_URL=""
+RESTORE_OFFLINE_PATH=""
+SERVE_INPUT=""
 declare -a ORIGINAL_ARGS=("$@")
 for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
   case "${ORIGINAL_ARGS[$arg_i]}" in
@@ -15,22 +17,41 @@ for ((arg_i = 0; arg_i < ${#ORIGINAL_ARGS[@]}; arg_i++)); do
       exit 0
       ;;
     --backup) REQUESTED_MODE=1 ;;
+    --serve | --serve-start)
+      REQUESTED_MODE=2
+      if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
+        SERVE_INPUT="${ORIGINAL_ARGS[$((arg_i + 1))]}"
+      fi
+      ;;
+    --serve-stop) REQUESTED_MODE=3 ;;
     --diagnose) REQUESTED_MODE=diagnose ;;
     --verbose | -v) DOCKER_MIGRATE_VERBOSE=1 ;;
     --check=*)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       export RESTORE_CHECK_ONLY=1
       RESTORE_URL="${ORIGINAL_ARGS[$arg_i]#*=}"
       ;;
     --restore=*)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       RESTORE_URL="${ORIGINAL_ARGS[$arg_i]#*=}"
       ;;
     --restore)
-      REQUESTED_MODE=2
+      REQUESTED_MODE=4
       if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
         [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
         RESTORE_URL="${ORIGINAL_ARGS[$((arg_i + 1))]}"
+      fi
+      ;;
+    --restore-offline=*)
+      REQUESTED_MODE=5
+      RESTORE_OFFLINE_PATH="${ORIGINAL_ARGS[$arg_i]#*=}"
+      ;;
+    --restore-offline)
+      REQUESTED_MODE=5
+      if ((arg_i + 1 < ${#ORIGINAL_ARGS[@]})) &&
+        [[ "${ORIGINAL_ARGS[$((arg_i + 1))]}" != --* ]]; then
+        RESTORE_OFFLINE_PATH="${ORIGINAL_ARGS[$((arg_i + 1))]}"
       fi
       ;;
   esac
@@ -42,10 +63,14 @@ if [[ -n "$REQUESTED_MODE" ]]; then
   MODE_PICK="$REQUESTED_MODE"
 elif [[ -t 0 ]]; then
   show_banner
-  echo "请选择功能："
-  echo " 1) 备份容器并传输"
-  echo " 2) 下载备份并恢复"
-  read -rp "请输入序号 [回车=1]：" MODE_PICK || true
+  echo "Выберите действие:"
+  echo "  1) Создать резервную копию контейнеров"
+  echo "  2) Запустить сервер раздачи"
+  echo "  3) Остановить сервер раздачи"
+  echo "  4) Восстановление через сеть"
+  echo "  5) Восстановление из архива (офлайн)"
+  echo "  6) Диагностика"
+  read -rp "Номер пункта [Enter=1]: " MODE_PICK || true
   MODE_PICK="${MODE_PICK:-1}"
 else
   MODE_PICK=1
@@ -53,16 +78,28 @@ fi
 
 case "$MODE_PICK" in
   1) : ;;
-  diagnose)
-    run_diagnose
+  2)
+    serve_start_main "$SERVE_INPUT"
     exit 0
     ;;
-  2)
+  3)
+    serve_stop_main
+    exit 0
+    ;;
+  4)
     restore_main "$RESTORE_URL"
     exit 0
     ;;
+  5)
+    restore_offline_main "$RESTORE_OFFLINE_PATH"
+    exit 0
+    ;;
+  6 | diagnose)
+    run_diagnose
+    exit 0
+    ;;
   *)
-    RED "[ERR] 无效选择：${MODE_PICK}"
+    RED "[ERR] Неверный выбор: ${MODE_PICK}"
     exit 1
     ;;
 esac

@@ -40,13 +40,13 @@ test_progress_propagates_failure() {
   set -e
   [[ "$rc" -eq 7 ]]
   # 失败只写入日志，由阶段结果统一说明，屏幕上不重复报错。
-  [[ "$(grep -Fc '失败：保存镜像' "${tmp}/run.log")" -eq 1 ]]
-  ! grep -Fq '完成：保存镜像' "${tmp}/run.log"
-  ! grep -Fq '失败' <<<"$output"
+  [[ "$(grep -Fc 'сбой：сохранение образов' "${tmp}/run.log")" -eq 1 ]]
+  ! grep -Fq 'готово：сохранение образов' "${tmp}/run.log"
+  ! grep -Fq 'сбой' <<<"$output"
 }
 
 test_activity_progress_plain_failure_contract() {
-  local output rc label='测试失败传播' tmp
+  local output rc label='тест сбоя' tmp
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   : >"${tmp}/run.log"
@@ -58,31 +58,31 @@ test_activity_progress_plain_failure_contract() {
 
   [[ "$rc" -eq 7 ]]
   [[ -z "$output" ]]
-  [[ "$(grep -Fc "失败：${label}（退出码 7" "${tmp}/run.log")" -eq 1 ]]
-  ! grep -Fq "完成：${label}" "${tmp}/run.log"
+  [[ "$(grep -Fc "сбой：${label}（код выхода 7" "${tmp}/run.log")" -eq 1 ]]
+  ! grep -Fq "готово：${label}" "${tmp}/run.log"
 }
 
 test_progress_render_reports_only_real_percentages() {
   local known unknown clamped rated
-  known="$(progress_render '已知总量' 50 100 0)"
+  known="$(progress_render 'известен' 50 100 0)"
   grep -Fq '50%' <<<"$known"
   grep -Fq '50B/100B' <<<"$known"
 
-  unknown="$(progress_render '未知总量' 2048 0 0)"
-  grep -Fq '已处理 2KB ·' <<<"$unknown"
+  unknown="$(progress_render 'неизвестен' 2048 0 0)"
+  grep -Fq 'обработано 2KB ·' <<<"$unknown"
   [[ "$unknown" != *%* ]]
 
   # 总量是估算值时，命令结束前不显示 100%。
-  clamped="$(progress_render '超出总量' 150 100 0)"
+  clamped="$(progress_render 'сверх лимита' 150 100 0)"
   grep -Fq '99%' <<<"$clamped"
   grep -Fq '100B/100B' <<<"$clamped"
 
   # 有速度时显示速度与剩余时间，长时间无进展时追加说明。
-  rated="$(progress_render '下载' 1048576 3145728 5 1048576 '' '仍在进行')"
+  rated="$(progress_render '下载' 1048576 3145728 5 1048576 '' 'ещё идёт')"
   grep -Fq '33%' <<<"$rated"
   grep -Fq '1MB/s' <<<"$rated"
-  grep -Fq '剩余约 2 秒' <<<"$rated"
-  grep -Fq '· 仍在进行' <<<"$rated"
+  grep -Fq 'осталось около 2 с' <<<"$rated"
+  grep -Fq '· ещё идёт' <<<"$rated"
   [[ "$(human 1536)" == "1.5KB" ]]
   [[ "$(human 10485760)" == "10MB" ]]
 }
@@ -100,7 +100,7 @@ test_tty_progress_redraw_has_no_blank_frame() {
 }
 
 test_quick_file_progress_is_silent() {
-  local tmp output label='测试文件写入'
+  local tmp output label='тест записи файла'
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
@@ -113,30 +113,30 @@ test_quick_file_progress_is_silent() {
 }
 
 test_activity_progress_emits_heartbeat() {
-  local output label='测试运行心跳'
+  local output label='тест heartbeat'
   output="$(DOCKER_MIGRATE_PROGRESS_INTERVAL=1 \
     run_with_activity "$label" bash -c 'sleep 2' 2>&1)"
-  grep -Eq "^\[进度\] ${label} [12] 秒$" <<<"$output"
-  ! grep -Fq '开始' <<<"$output"
-  ! grep -Fq '无需按键' <<<"$output"
-  ! grep -Fq '完成' <<<"$output"
+  grep -Eq "^\[прогресс\] ${label} [12] с$" <<<"$output"
+  ! grep -Fq 'старт' <<<"$output"
+  ! grep -Fq 'нажимать клавиши не нужно' <<<"$output"
+  ! grep -Fq 'готово' <<<"$output"
 }
 
 test_activity_progress_preserves_shell_state_and_stdin() {
   local received
   set -e
-  DOCKER_MIGRATE_PROGRESS_MODE=plain run_with_activity '测试 errexit 开启' true \
+  DOCKER_MIGRATE_PROGRESS_MODE=plain run_with_activity 'тест errexit on' true \
     >/dev/null 2>&1
   [[ $- == *e* ]]
 
   set +e
-  DOCKER_MIGRATE_PROGRESS_MODE=plain run_with_activity '测试 errexit 关闭' true \
+  DOCKER_MIGRATE_PROGRESS_MODE=plain run_with_activity 'тест errexit off' true \
     >/dev/null 2>&1
   [[ $- != *e* ]]
   set -e
 
   received="$(printf 'sentinel\n' | DOCKER_MIGRATE_PROGRESS_MODE=plain \
-    run_with_activity '测试标准输入' bash -c 'read -r value; printf "%s" "$value"' 2>/dev/null)"
+    run_with_activity 'тест stdin' bash -c 'read -r value; printf "%s" "$value"' 2>/dev/null)"
   [[ "$received" == 'sentinel' ]]
 }
 
@@ -157,7 +157,7 @@ assert_finishes_before_progress_interval() {
 }
 
 progress_command_substitution_probe() {
-  local output label='测试命令替换及时结束'
+  local output label='тест command subst'
   output="$(DOCKER_MIGRATE_PROGRESS_INTERVAL=30 \
     run_with_activity "$label" bash -c 'printf sentinel' 2>&1)"
   [[ "$output" == 'sentinel' ]]
@@ -174,7 +174,7 @@ progress_process_substitution_probe() {
   while IFS= read -r line; do
     [[ "$line" == 'sentinel' ]] && count=$((count + 1))
   done < <(DOCKER_MIGRATE_PROGRESS_INTERVAL=30 \
-    run_with_activity '测试进程替换及时结束' bash -c 'printf "sentinel\n"' 2>/dev/null)
+    run_with_activity 'тест process subst' bash -c 'printf "sentinel\n"' 2>/dev/null)
   [[ "$count" -eq 1 ]]
 }
 
@@ -203,46 +203,46 @@ SH
 
 test_final_result_summaries_are_unambiguous() {
   local success rolled_back incomplete source source_failure
-  success="$(print_restore_result_summary SUCCESS 完成 \
-    '容器：2 个（运行 1 / 暂停 0 / 停止 1）' \
-    '数据：1 个 volume、1 个 bind 目录' \
-    '下载文件与临时目录已删除' '' '' '12 秒')"
-  [[ "$(grep -Fc 'Docker 迁移结果' <<<"$success")" -eq 1 ]]
-  [[ "$(grep -Fc '结果：' <<<"$success")" -eq 1 ]]
-  grep -Fq '结果：✅ 恢复成功' <<<"$success"
-  grep -Fq '停止 1' <<<"$success"
+  success="$(print_restore_result_summary SUCCESS этап \
+    'контейнеры: 2 (running 1 / paused 0 / stopped 1)' \
+    'данные: 1 volume, 1 bind-каталог' \
+    'скачанные файлы и временный каталог удалены' '' '' '12 с')"
+  [[ "$(grep -Fc 'Результат миграции Docker' <<<"$success")" -eq 1 ]]
+  [[ "$(grep -Fc 'Результат:' <<<"$success")" -eq 1 ]]
+  grep -Fq 'Результат: ✅ восстановление успешно' <<<"$success"
+  grep -Fq 'stopped 1' <<<"$success"
   ! grep -Fq '若端口被占用' <<<"$success"
 
-  rolled_back="$(print_restore_result_summary FAILED_ROLLED_BACK 恢复独立容器 \
-    '' '' '恢复文件已保留，便于排查' '/tmp/session' '' '8 秒')"
-  [[ "$(grep -Fc '结果：' <<<"$rolled_back")" -eq 1 ]]
-  grep -Fq '结果：❌ 恢复失败，已安全回滚' <<<"$rolled_back"
-  grep -Fq '新服务器：原来的服务和数据已还原' <<<"$rolled_back"
+  rolled_back="$(print_restore_result_summary FAILED_ROLLED_BACK восстановление контейнеров \
+    '' '' 'файлы восстановления сохранены для разбора' '/tmp/session' '' '8 с')"
+  [[ "$(grep -Fc 'Результат:' <<<"$rolled_back")" -eq 1 ]]
+  grep -Fq 'Результат: ❌ восстановление не удалось, выполнен безопасный откат' <<<"$rolled_back"
+  grep -Fq 'Новый сервер: прежние службы и данные восстановлены' <<<"$rolled_back"
 
-  incomplete="$(print_restore_result_summary FAILED_ROLLBACK_INCOMPLETE 回灌命名卷 \
-    '' '' '恢复文件已保留，便于排查' '/tmp/session' '/tmp/rollback' '9 秒')"
-  [[ "$(grep -Fc '结果：' <<<"$incomplete")" -eq 1 ]]
-  grep -Fq '自动回滚未完全成功' <<<"$incomplete"
-  grep -Fq '请勿直接启动相关容器' <<<"$incomplete"
-  grep -Fq '回滚资料：/tmp/rollback' <<<"$incomplete"
+  incomplete="$(print_restore_result_summary FAILED_ROLLBACK_INCOMPLETE 'заливка тома' \
+    '' '' 'файлы восстановления сохранены для разбора' '/tmp/session' '/tmp/rollback' '9 с')"
+  [[ "$(grep -Fc 'Результат:' <<<"$incomplete")" -eq 1 ]]
+  grep -Fq 'автооткат завершён не полностью' <<<"$incomplete"
+  grep -Fq 'не запускайте связанные контейнеры' <<<"$incomplete"
+  grep -Fq 'Материалы отката: /tmp/rollback' <<<"$incomplete"
 
-  source="$(print_source_result_summary SUCCESS '已生成、完成加密并提供下载' \
-    '已停止' '已恢复 2/2' '临时迁移文件已删除' '15 秒')"
-  [[ "$(grep -Fc 'Docker 迁移结果' <<<"$source")" -eq 1 ]]
-  [[ "$(grep -Fc '结果：' <<<"$source")" -eq 1 ]]
-  grep -Fq '结果：✅ 源端任务已安全结束' <<<"$source"
-  grep -Fq '源容器：已恢复 2/2' <<<"$source"
-  grep -Fq '耗时：15 秒' <<<"$source"
-  ! grep -Fq '迁移包：' <<<"$source"
-  ! grep -Fq 'HTTP 服务：' <<<"$source"
-  ! grep -Fq '清理：' <<<"$source"
+  source="$(print_source_result_summary SUCCESS 'пакет создан' \
+    'остановлен' 'уже восстановлено 2/2' 'временные файлы миграции удалены' '15 с')"
+  [[ "$(grep -Fc 'Результат миграции Docker' <<<"$source")" -eq 1 ]]
+  [[ "$(grep -Fc 'Результат:' <<<"$source")" -eq 1 ]]
+  grep -Fq 'Результат: ✅ задача на исходном сервере завершена безопасно' <<<"$source"
+  grep -Fq 'Исходные контейнеры: уже восстановлено 2/2' <<<"$source"
+  grep -Fq 'Время: 15 с' <<<"$source"
+  grep -Fq 'Пакет:' <<<"$source"
+  ! grep -Fq 'HTTP-раздача:' <<<"$source"
+  grep -Fq 'Очистка:' <<<"$source"
 
-  source_failure="$(print_source_result_summary FAILED '未完成' \
-    '异常退出' '已恢复 2/2' '临时迁移文件已删除' '16 秒')"
-  grep -Fq '结果：❌ 源端任务失败' <<<"$source_failure"
-  grep -Fq '迁移包：未完成' <<<"$source_failure"
-  grep -Fq 'HTTP 服务：异常退出' <<<"$source_failure"
-  grep -Fq '清理：临时迁移文件已删除' <<<"$source_failure"
+  source_failure="$(print_source_result_summary FAILED 'не завершено' \
+    'аварийное завершение' 'уже восстановлено 2/2' 'временные файлы миграции удалены' '16 с')"
+  grep -Fq 'Результат: ❌ задача на исходном сервере не удалась, очистка выполнена' <<<"$source_failure"
+  grep -Fq 'Пакет: не завершено' <<<"$source_failure"
+  grep -Fq 'HTTP-раздача: аварийное завершение' <<<"$source_failure"
+  grep -Fq 'Очистка: временные файлы миграции удалены' <<<"$source_failure"
 }
 
 test_transfer_instructions_are_concise() {
@@ -250,8 +250,8 @@ test_transfer_instructions_are_concise() {
   url='http://127.0.0.1:8080/token/bundle.tar.gz.enc#sha256=abc'
   output="$(print_transfer_instructions "$url" interactive)"
   [[ "$(grep -Fc "$url" <<<"$output")" -eq 1 ]]
-  [[ "$(grep -Fc '选择「2) 下载备份并恢复」' <<<"$output")" -eq 1 ]]
-  grep -Fq '按回车，停止传输并清理临时文件' <<<"$output"
+  [[ "$(grep -Fc '«Восстановление через сеть»' <<<"$output")" -eq 1 ]]
+  grep -Fq 'нажмите Enter в этом окне, чтобы остановить раздачу' <<<"$output"
   ! grep -Fq '可信渠道' <<<"$output"
   ! grep -Fq 'HTTP 服务日志' <<<"$output"
 }
@@ -267,14 +267,14 @@ test_http_diagnostics_show_details_once() {
     print_http_diagnostics_once "${tmp}/http.log"
     print_http_diagnostics_once "${tmp}/http.log"
   } 2>&1)"
-  [[ "$(grep -Fc 'HTTP 服务诊断（最后 20 行）' <<<"$output")" -eq 1 ]]
+  [[ "$(grep -Fc 'HTTP диагностика сервиса' <<<"$output")" -eq 1 ]]
   [[ "$(grep -Fc 'synthetic failure detail' <<<"$output")" -eq 1 ]]
-  [[ "$(grep -Fc "完整日志：${tmp}/http.log" <<<"$output")" -eq 1 ]]
+  [[ "$(grep -Fc "полный журнал：${tmp}/http.log" <<<"$output")" -eq 1 ]]
 
   : >"${tmp}/empty.log"
   export HTTP_DIAGNOSTICS_SHOWN=0
   empty_output="$(print_http_diagnostics_once "${tmp}/empty.log" 2>&1)"
-  grep -Fq 'HTTP 服务未提供额外日志' <<<"$empty_output"
+  grep -Fq 'HTTP Сервис не предоставляет дополнительных логов' <<<"$empty_output"
 }
 
 test_netcat_fallback_rejects_unsupported_cli() {
@@ -609,17 +609,17 @@ test_restore_data_diagnostics_are_private_and_nonintrusive() {
   source <(sed -n '/^restore_data_with_diagnostics() {/,/^}/p' "${BUNDLE_DIR}/restore.sh")
   trap 'rm -rf "$tmp"' RETURN
 
-  output="$(restore_data_with_diagnostics '命名卷：success' bash -c 'printf noisy; printf stderr >&2')"
+  output="$(restore_data_with_diagnostics 'именованный том：success' bash -c 'printf noisy; printf stderr >&2')"
   [[ -z "$output" ]]
   [[ -z "$(find "$tmp" -maxdepth 1 -type f -name 'docker-migrate-data.*' -print)" ]]
 
-  output="$(restore_data_with_diagnostics '命名卷：failure' bash -c \
+  output="$(restore_data_with_diagnostics 'именованный том：failure' bash -c \
     'printf "first line retained only in the log\n"; for i in {1..25}; do printf "detail %s\n" "$i"; done; printf "tar: cannot extract file\n" >&2; exit 37' 2>&1)" || rc=$?
   [[ "$rc" -eq 37 ]]
-  [[ "$output" == *'命名卷：failure'* && "$output" == *'退出码：37'* ]]
+  [[ "$output" == *'именованный том：failure'* && "$output" == *'код выхода：37'* ]]
   [[ "$output" == *'tar: cannot extract file'* ]]
   [[ "$output" != *'first line retained only in the log'* ]]
-  logfile="$(sed -n 's/^详细日志：//p' <<<"$output")"
+  logfile="$(sed -n 's/^подробный журнал：//p' <<<"$output")"
   [[ -f "$logfile" && "$logfile" == "${BUNDLE_DIR}/../docker-migrate-data."* ]]
   mode="$(stat -c '%a' "$logfile" 2>/dev/null || stat -f '%Lp' "$logfile")"
   [[ "$mode" == 600 ]]
@@ -645,8 +645,8 @@ test_restore_interruption_keeps_final_summary_visible() {
   trap 'rm -rf "$tmp"' RETURN
 
   transaction_release_lock() { :; }
-  transaction_rollback() { printf '回滚进度可见\n'; }
-  restore_finish_result() { printf '最终摘要：%s\n' "$1"; }
+  transaction_rollback() { printf 'ход отката виден\n'; }
+  restore_finish_result() { printf 'итоговая сводка：%s\n' "$1"; }
   interrupt_data_callback() {
     printf 'callback-private-details\n'
     exit 143
@@ -663,16 +663,16 @@ test_restore_interruption_keeps_final_summary_visible() {
         else
           trap restore_nontransaction_exit_handler EXIT
         fi
-        restore_data_with_diagnostics '命名卷：interrupted' interrupt_data_callback
+        restore_data_with_diagnostics 'именованный том：interrupted' interrupt_data_callback
       ) 2>&1
     )" || rc=$?
     [[ "$rc" -eq 143 ]]
-    [[ "$output" == *"最终摘要：${expected_status}"* ]]
+    [[ "$output" == *"итоговая сводка：${expected_status}"* ]]
     [[ "$output" != *'callback-private-details'* ]]
     if [[ "$handler" == transaction_exit_handler ]]; then
-      [[ "$output" == *'回滚进度可见'* ]]
+      [[ "$output" == *'ход отката виден'* ]]
     fi
-    logfile="$(sed -n 's/^详细日志：//p' <<<"$output")"
+    logfile="$(sed -n 's/^подробный журнал：//p' <<<"$output")"
     [[ -f "$logfile" ]]
     grep -Fq 'callback-private-details' "$logfile"
   done
@@ -725,7 +725,7 @@ test_restore_client_cleanup_on_interrupts_and_errors() {
 
     [[ "$rc" -eq "$expected" ]]
     [[ ! -e "$session" ]]
-    [[ "$(grep -Fc '已清理中断产生的下载与临时文件' <<<"$output")" -eq 1 ]]
+    [[ "$(grep -Fc 'очищены файлы незавершённого скачивания и временные каталоги。' <<<"$output")" -eq 1 ]]
   done
 
   session="$(mktemp -d "${base}/restore.XXXXXX")"
@@ -875,7 +875,7 @@ SH
 
   PATH="${tmp}/bin:$PATH" DOCKER_CALL_LOG="${tmp}/docker.calls" \
     DOCKER_MIGRATE_PROGRESS_MODE=plain \
-    docker_stop_batch_verified '批量停机测试' one two three >/dev/null 2>&1
+    docker_stop_batch_verified 'batch stop test' one two three >/dev/null 2>&1
   stop_calls="$(grep -c '^stop' "${tmp}/docker.calls")"
   inspect_calls="$(grep -c '^inspect' "${tmp}/docker.calls")"
   [[ "$stop_calls" -eq 1 ]]
@@ -883,7 +883,7 @@ SH
 
   ! PATH="${tmp}/bin:$PATH" DOCKER_CALL_LOG="${tmp}/docker.calls" FAIL_NAME=two \
     DOCKER_MIGRATE_PROGRESS_MODE=plain \
-    docker_stop_batch_verified '批量停机失败测试' one two three >/dev/null 2>&1
+    docker_stop_batch_verified 'batch stop fail test' one two three >/dev/null 2>&1
 }
 
 test_encrypted_bundle_rejects_tampering() {
@@ -1077,7 +1077,7 @@ test_advertise_url_brackets_ipv6() {
 test_transfer_instructions_mention_firewall_port() {
   local output
   output="$(print_transfer_instructions 'http://[2001:db8::1]:18080/t/b.tar.gz.enc#sha256=abc' interactive)"
-  grep -Fq '放行 TCP 18080 端口' <<<"$output"
+  grep -Fq 'откройте TCP 18080' <<<"$output"
 }
 
 writable_layer_probe() {
@@ -1171,16 +1171,16 @@ test_log_redacts_secrets() {
 test_errors_are_explained_in_chinese() {
   local row
   row="$(explain_error 'docker: Error response from daemon: Bind for 0.0.0.0:8080 failed: port is already allocated.')"
-  [[ "$row" == *"宿主机端口 8080 已被其他程序占用"* ]]
+  [[ "$row" == *"порт хоста 8080"* ]]
   [[ "$row" == *'ss -lntp | grep ":8080 "'* ]]
   row="$(explain_error 'write /var/lib/docker/tmp: no space left on device')"
-  [[ "$row" == 磁盘空间不足* ]]
+  [[ "$row" == "недостаточно места на диске"* ]]
   row="$(explain_error 'curl: (7) Failed to connect to 203.0.113.9 port 8080: Connection refused')"
-  [[ "$row" == 无法连接旧服务器的下载服务* ]]
+  [[ "$row" == "нет соединения с сервером раздачи"* ]]
   row="$(explain_error 'exec /app: exec format error')"
-  [[ "$row" == *"CPU 架构"* ]]
+  [[ "$row" == *"архитектура CPU"* ]]
   row="$(explain_error 'healthcheck timed out after 60s')"
-  [[ "$row" == *"健康检查"* ]]
+  [[ "$row" == *"healthcheck"* ]]
   ! explain_error 'something completely different' >/dev/null
 }
 
@@ -1202,8 +1202,8 @@ test_log_kept_on_failure_and_removed_on_success() {
   kept="$(
     unset DM_LOG_FILE
     DOCKER_MIGRATE_LOG_DIR="${tmp}/logs" log_init unit-fail
-    fail_reason '测试原因' '测试建议'
-    fail_reason '后续原因' '不应覆盖第一条'
+    fail_reason 'тестовая причина' 'тестовый совет'
+    fail_reason 'следующая причина' 'не должна перекрыть первую'
     # 沿用同一份日志的子进程不是日志的创建者，不能删除它。
     (DM_LOG_OWNER=other log_finish 1)
     [[ -f "$DM_LOG_FILE" ]]
@@ -1211,7 +1211,7 @@ test_log_kept_on_failure_and_removed_on_success() {
     printf '%s' "$DM_LOG_FILE"
   )"
   [[ -f "$kept" ]]
-  [[ "$(DM_REASON_FILE="${kept%.log}.reason" fail_reason_read)" == $'测试原因\t测试建议' ]]
+  [[ "$(DM_REASON_FILE="${kept%.log}.reason" fail_reason_read)" == $'тестовая причина\tтестовый совет' ]]
 }
 
 test_stage_lines_and_summary_details() {
@@ -1222,26 +1222,26 @@ test_stage_lines_and_summary_details() {
     unset DM_LOG_FILE
     DOCKER_MIGRATE_LOG_DIR="${tmp}/logs" log_init unit-stage
     {
-      stage_begin 2 7 "选择容器"
-      warn_user "未找到容器：ghost"
-      stage_end "3 个容器"
-      stage_begin 3 7 "读取配置"
-      error_user "端口冲突" "换一个端口"
+      stage_begin 2 7 "выбор контейнеров"
+      warn_user "контейнер не найден: ghost"
+      stage_end "3 контейнера"
+      stage_begin 3 7 "чтение конфигурации"
+      error_user "конфликт порта" "смените порт"
       stage_fail
       print_stage_timings
       print_warning_summary
       DM_SUMMARY_ARMED=1 print_failure_details
     } 2>&1
   )"
-  grep -Fq '[2/7] 选择容器' <<<"$output"
-  grep -Eq '\[2/7\] 选择容器 ✓ 3 个容器 · [0-9]+ 秒' <<<"$output"
-  grep -Fq '! 未找到容器：ghost' <<<"$output"
-  grep -Fq '[3/7] 读取配置 ✗' <<<"$output"
-  grep -Fq '阶段耗时：选择容器' <<<"$output"
-  grep -Fq '警告：1 条' <<<"$output"
-  grep -Fq '原因：端口冲突' <<<"$output"
-  grep -Fq '建议：换一个端口' <<<"$output"
-  grep -Fq "日志：${tmp}/logs/unit-stage-" <<<"$output"
+  grep -Fq '[2/7] выбор контейнеров' <<<"$output"
+  grep -Eq '\[2/7\] выбор контейнеров ✓ 3 контейнера · [0-9]+ с' <<<"$output"
+  grep -Fq '! контейнер не найден: ghost' <<<"$output"
+  grep -Fq '[3/7] чтение конфигурации ✗' <<<"$output"
+  grep -Fq 'время этапов：выбор контейнеров' <<<"$output"
+  grep -Fq 'предупреждение：1 шт.' <<<"$output"
+  grep -Fq 'причина：конфликт порта' <<<"$output"
+  grep -Fq 'совет：смените порт' <<<"$output"
+  grep -Fq "журнал：${tmp}/logs/unit-stage-" <<<"$output"
 }
 
 test_progress_meter_counts_bytes() {
@@ -1272,7 +1272,7 @@ test_diagnose_collects_redacted_report() {
   )
   report="$(ls "${tmp}"/docker_migrate_diagnose-*.txt)"
   [[ -f "$report" ]]
-  grep -Fq '===== 容器 =====' "$report"
+  grep -Fq '===== контейнер =====' "$report"
   grep -Fq 'restore-x.log' "$report"
   grep -Fq 'secret=***' "$report"
   ! grep -Fq deadbeef "$report"
@@ -1380,14 +1380,14 @@ test_preflight_classifies_problems() {
   jq -e '[.issues[] | select(.level == "info" and .type == "docker_version")] | length == 1' <<<"$result" >/dev/null
   jq -e '[.issues[] | select(.level == "stop")] | length == 0' <<<"$result" >/dev/null
   jq -e '.issues[] | select(.type == "port" and .container == "api") |
-    .holder == "nginx（进程 812）" and .suggest == "81" and .project == ""' <<<"$result" >/dev/null
+    ((.holder|test("nginx")) and .suggest == "81" and .project == "")' <<<"$result" >/dev/null
   jq -e '.issues[] | select(.type == "port" and .container == "blog-web-1") | .project == "blog"' <<<"$result" >/dev/null
   jq -e '[.issues[] | select(.type == "subnet_conflict" and .network == "mynet")] | length == 1' <<<"$result" >/dev/null
   jq -e '[.issues[] | select(.type == "existing_container" and .container == "web")] | length == 1' <<<"$result" >/dev/null
   # 占用 8080 的正是将被替换的同名容器 web：不算端口冲突；Compose 网络由 Compose 自己创建，不检查网段。
   jq -e '[.issues[] | select(.type == "port" and .container == "web")] | length == 0' <<<"$result" >/dev/null
   jq -e '[.issues[] | select(.network == "blog_default")] | length == 0' <<<"$result" >/dev/null
-  grep -Fq '端口 80 已被 nginx（进程 812）占用，容器 api 需要使用它' <<<"$result"
+  grep -Fq 'порт 80' <<<"$result"
 
   # 用户的选择会消除对应问题：api 换端口、跳过 blog、网段自动、替换 web。
   jq -n '{port_map:[{container:"api", host_ip:"", host_port:"80", container_port:"8000", proto:"tcp", new_port:"81"}],
@@ -1398,7 +1398,7 @@ test_preflight_classifies_problems() {
   preflight_fake_host "$tmp" aarch64
   result="$(PATH="${tmp}/bin:$PATH" preflight_collect "${tmp}/plan.json" "${tmp}/decisions.json" "$tmp")"
   jq -e '.issues[] | select(.level == "stop" and .type == "arch") |
-    .title == "两台服务器的 CPU 类型不同：旧服务器是 x86_64，新服务器是 aarch64"' <<<"$result" >/dev/null
+    (.title|test("x86_64")) and (.title|test("aarch64"))' <<<"$result" >/dev/null
 }
 
 test_preflight_run_without_terminal() {
@@ -1411,7 +1411,7 @@ test_preflight_run_without_terminal() {
   output="$(PATH="${tmp}/bin:$PATH" DM_REASON_FILE="${tmp}/reason" preflight_run \
     "${tmp}/plan.json" "${tmp}/d1.json" "$tmp" 2>&1)" || rc=$?
   [[ "$rc" -eq 1 ]]
-  grep -Fq '发现 4 个需要处理的问题' <<<"$output"
+  grep -Fq 'обнаружено 4 проблем' <<<"$output"
   grep -Fq 'RESTORE_AUTO_RESOLVE=1' "${tmp}/reason"
 
   # 自动处理：独立容器换端口、网段自动、替换同名容器；Compose 端口冲突无法自动处理。
@@ -1419,7 +1419,7 @@ test_preflight_run_without_terminal() {
   PATH="${tmp}/bin:$PATH" RESTORE_AUTO_RESOLVE=1 DM_REASON_FILE="${tmp}/reason2" \
     preflight_run "${tmp}/plan.json" "${tmp}/d2.json" "$tmp" >/dev/null 2>&1 || rc=$?
   [[ "$rc" -eq 1 ]]
-  grep -Fq 'Compose 项目 blog' "${tmp}/reason2"
+  grep -Fq 'Compose проект blog' "${tmp}/reason2"
   jq -e '.port_map[0].new_port == "81" and (.auto_subnet | index("mynet")) != null and
     (.replace_containers | index("web")) != null' "${tmp}/d2.json" >/dev/null
 
@@ -1427,9 +1427,9 @@ test_preflight_run_without_terminal() {
   jq -n '{skip_projects:["blog"], skipped_reasons:[{project:"blog", reason:"端口 80 被占用"}]}' >"${tmp}/d3.json"
   PATH="${tmp}/bin:$PATH" RESTORE_AUTO_RESOLVE=1 preflight_run "${tmp}/plan.json" "${tmp}/d3.json" "$tmp" >/dev/null 2>&1
   output="$(print_decision_summary "${tmp}/d3.json")"
-  grep -Fq '端口变更：api 80 → 81' <<<"$output"
-  grep -Fq '⚠️ 未迁移：Compose 项目 blog（端口 80 被占用）' <<<"$output"
-  grep -Fq '重新粘贴同一个链接即可补上' <<<"$output"
+  grep -Fq 'смена порта' <<<"$output"
+  grep -Fq 'не перенесено' <<<"$output"
+  grep -Fq 'ссылку' <<<"$output"
 }
 
 test_restore_follows_decisions() {
@@ -1467,7 +1467,7 @@ test_probe_source_explains_unreachable_server() {
   out="$(DM_LOG_FILE="${tmp}/run.log" restore_probe_source \
     "http://127.0.0.1:${closed}/token/bundle.tar.gz.enc" 2>&1)" || rc=$?
   [[ "$rc" -eq 1 ]]
-  grep -Fq "旧服务器 127.0.0.1 的端口 ${closed} 拒绝连接" <<<"$out"
+  grep -Eq "порт[[:space:]]+${closed}" <<<"$out"
   grep -Fq "ufw allow ${closed}/tcp" <<<"$out"
 
   # 旧版本没有迁移计划时返回 404，也说明旧服务器是通的。

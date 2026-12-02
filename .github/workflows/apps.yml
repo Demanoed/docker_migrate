@@ -1,7 +1,7 @@
 name: apps
 
-# 两台模拟服务器之间迁移真实应用（tests/apps/）。每个应用单独一个任务、同时运行；
-# 每周再跑一次，及早发现上游镜像更新带来的问题。
+# Миграция реальных приложений между двумя имитированными серверами (tests/apps/).
+# Каждое приложение — отдельная job, параллельно; раз в неделю — для свежих образов upstream.
 on:
   push:
     branches: [master]
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: 只跑某一个应用（留空 = 全部）
+        description: Только одно приложение (пусто = все)
         required: false
         default: ""
 

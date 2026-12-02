@@ -1,7 +1,7 @@
 #####################################
-# 元数据采集
+# сбор метаданных
 #####################################
-stage_begin 3 7 "读取配置"
+stage_begin 3 7 "чтение конфигурации"
 declare -A IMGSET=()
 declare -A NETWORKS=()
 declare -A CONTAINER_NAME=()
@@ -12,17 +12,17 @@ declare -A SELECTED_COMPOSE_COUNT=()
 declare -A COMPOSE_SERVICE_COUNT=()
 declare -A SELECTED_INSPECT_JSON=()
 
-# 关键修复：重新按最终选择的容器统计 compose 分组数量，避免菜单阶段归类为单容器，元数据阶段又被重新归为 compose。
+# критическое исправление：Пересчитать статистику по финально выбранным контейнерам compose число групп，Чтобы этап меню не классифицировался как один контейнер，Этап метаданных снова отнесён к категории compose。
 metadata_total=${#IDS[@]}
 metadata_index=0
 for id in "${IDS[@]}"; do
   metadata_index=$((metadata_index + 1))
   jtmp="$(docker inspect "$id")"
-  progress_count "分析容器" "$metadata_index" "$metadata_total" "$(jq -r '.[0].Name | ltrimstr("/")' <<<"$jtmp")"
+  progress_count "анализ контейнеров" "$metadata_index" "$metadata_total" "$(jq -r '.[0].Name | ltrimstr("/")' <<<"$jtmp")"
   SELECTED_INSPECT_JSON["$id"]="$jtmp"
   projtmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$jtmp")
   wdirtmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$jtmp")
-  # 兼容 v1：缺少 working_dir 时从 config_files 推断
+  # совместимость v1：отсутствует working_dir при извлечении из config_files вывести
   if [[ -z "$wdirtmp" && -n "$projtmp" ]]; then
     cfgstmp=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$jtmp")
     if [[ -n "$cfgstmp" ]]; then
@@ -47,7 +47,7 @@ for id in "${IDS[@]}"; do
   metadata_index=$((metadata_index + 1))
   j="${SELECTED_INSPECT_JSON[$id]}"
   name=$(jq -r '.[0].Name | ltrimstr("/")' <<<"$j")
-  progress_count "读取容器配置" "$metadata_index" "$metadata_total" "$name"
+  progress_count "читать конфигурацию контейнера" "$metadata_index" "$metadata_total" "$name"
   img=$(jq -r '.[0].Config.Image' <<<"$j")
   CONTAINER_NAME["$id"]="$name"
   IMGSET["$img"]=1
@@ -55,7 +55,7 @@ for id in "${IDS[@]}"; do
   proj=$(jq -r '.[0].Config.Labels["com.docker.compose.project"] // empty' <<<"$j")
   wdir=$(jq -r '.[0].Config.Labels["com.docker.compose.project.working_dir"] // empty' <<<"$j")
   cfgs=$(jq -r '.[0].Config.Labels["com.docker.compose.project.config_files"] // empty' <<<"$j")
-  # 兼容 v1：缺少 working_dir 时从 config_files 推断
+  # совместимость v1：отсутствует working_dir при извлечении из config_files вывести
   if [[ -z "$wdir" && -n "$proj" ]]; then
     if [[ -n "$cfgs" ]]; then
       mapfile -t cfgs_arr < <(compose_config_files_split "$cfgs")
@@ -82,14 +82,14 @@ for id in "${IDS[@]}"; do
       service_key="${key}|${compose_service}"
       COMPOSE_SERVICE_COUNT["$service_key"]=$((${COMPOSE_SERVICE_COUNT["$service_key"]:-0} + 1))
     else
-      BACKUP_FAILURES+=("Compose 容器缺少 service 标签：$name")
+      BACKUP_FAILURES+=("Compose в контейнере отсутствует service метка：$name")
     fi
   else
     CONTAINER_IS_COMPOSE["$id"]=0
   fi
 
-  # 所有选中容器的非内置网络都要保存。多服务 Compose 的 external 网络
-  # 也依赖这里的完整 driver/IPAM/options，不能只采集独立容器网络。
+  # Сохранить все не встроенные сети выбранных контейнеров。несколько сервисов Compose   external сеть
+  # Также зависит от полноты здесь driver/IPAM/options，Нельзя собирать только сети отдельных контейнеров。
   mapfile -t nets < <(jq -r '.[0].NetworkSettings.Networks | keys[]?' <<<"$j" || true)
   for n in "${nets[@]}"; do
     case "$n" in bridge | host | none) : ;; *) NETWORKS["$n"]=1 ;; esac
@@ -98,7 +98,7 @@ for id in "${IDS[@]}"; do
   echo "$j" >"${BUNDLE}/meta/${name}.inspect.json"
 done
 
-# 保存选中容器使用的自定义网络定义，而不只保存网络名称。
+# Сохранить определения пользовательских сетей выбранных контейнеров，А не только имя сети。
 for network_name in "${!NETWORKS[@]}"; do
   network_id="$(printf '%s' "$network_name" | cksum | awk '{print $1}')"
   if ! docker network inspect "$network_name" | jq '.[0] | {
@@ -115,22 +115,22 @@ for network_name in "${!NETWORKS[@]}"; do
         config: (.IPAM.Config // [])
       }
     }' >"${BUNDLE}/networks/${network_id}.json"; then
-    BACKUP_FAILURES+=("网络元数据采集失败：$network_name")
+    BACKUP_FAILURES+=("Не удалось собрать метаданные сети：$network_name")
   fi
 done
 
 #####################################
-# 打包 Compose 配置（绝对/相对路径）
+# упаковка Compose конфигурация（абсолютный/относительный путь）
 #####################################
 if ((${#COMPOSE_GROUP[@]})); then
-  detail "打包 Docker Compose 项目配置"
+  detail "упаковка Docker Compose конфигурация проекта"
   compose_total=${#COMPOSE_GROUP[@]}
   compose_index=0
   for key in "${!COMPOSE_GROUP[@]}"; do
     compose_index=$((compose_index + 1))
     proj="${key%%|*}"
     wdir="${key#*|}"
-    progress_count "采集 Compose 配置" "$compose_index" "$compose_total" "$proj"
+    progress_count "сбор Compose конфигурация" "$compose_index" "$compose_total" "$proj"
     dest="${BUNDLE}/compose/${proj}"
     mkdir -p "$dest"
     cfgs="${COMPOSE_CFGS[$key]:-}"
@@ -153,7 +153,7 @@ if ((${#COMPOSE_GROUP[@]})); then
           cp -a "$src" "$dest/"
           CFG_SOURCE_ARGS+=(-f "$src")
         else
-          BACKUP_FAILURES+=("Compose 配置文件缺失：$src")
+          BACKUP_FAILURES+=("Compose отсутствует файл конфигурации：$src")
         fi
       done
     fi
@@ -164,10 +164,10 @@ if ((${#COMPOSE_GROUP[@]})); then
       fi
     done
 
-    # 使用全部 -f 文件生成规范配置，合并覆盖文件并解析 env_file。
+    # использовать всё -f Файл формирует нормативную конфигурацию，Объединить файлы override и разобрать env_file。
     if ((${#CFG_SOURCE_ARGS[@]} > 0)); then
       resolved_tmp="${dest}/.resolved_config.yml.tmp"
-      detail "解析 Compose 配置：$proj"
+      detail "разбор Compose конфигурация：$proj"
       compose_log="${DM_LOG_FILE:-/dev/null}"
       if docker compose version >/dev/null 2>&1 &&
         { docker compose -p "$proj" --project-directory "$wdir" "${CFG_SOURCE_ARGS[@]}" config --no-path-resolution >"$resolved_tmp" 2>>"$compose_log" ||
@@ -178,11 +178,11 @@ if ((${#COMPOSE_GROUP[@]})); then
         mv "$resolved_tmp" "${dest}/_resolved_config.yml"
       else
         rm -f "$resolved_tmp"
-        warn_user "Compose 项目 ${proj} 无法生成解析后的配置，将使用原始配置文件"
+        warn_user "Compose проект ${proj} Не удалось сформировать разобранную конфигурацию，Будет использован исходный файл конфигурации"
       fi
     fi
 
-    # 原始配置回退：收集常见 env_file 语法并保留相对目录结构。
+    # откат к исходной конфигурации：собрать типичные env_file Сохранить синтаксис и относительную структуру каталогов。
     for cfg in "$dest"/*.yml "$dest"/*.yaml; do
       [[ -f "$cfg" ]] || continue
       while IFS= read -r ef; do

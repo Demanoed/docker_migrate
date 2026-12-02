@@ -10,21 +10,21 @@ transaction_remove_new_services() {
           if transaction_container_exists "$name"; then
             dm_quiet docker rm -f "$name" || true
             if transaction_container_exists "$name"; then
-              warn " · 本次新建的容器 ${name} 没能停止并删除"
+              warn " · Контейнеры, созданные в этой сессии ${name} Не удалось остановить и удалить"
               rc=1
             fi
           fi
         elif transaction_container_exists "$name"; then
-          # WAL 已写入但 rename 尚未发生；当前仍是原容器，不删除。
+          # WAL записано, но rename ещё не произошло；сейчас это по-прежнему исходный контейнер，не удалять。
           :
         else
-          warn " · 容器 ${name} 和它的备份都找不到了"
+          warn " · контейнер ${name} и его резервная копия не найдены"
           rc=1
         fi
       elif [[ "$had_old" == "0" ]]; then
         dm_quiet docker rm -f "$name" || true
         if transaction_container_exists "$name"; then
-          warn " · 本次新建的容器 ${name} 没能停止并删除"
+          warn " · Контейнеры, созданные в этой сессии ${name} Не удалось остановить и удалить"
           rc=1
         fi
       fi
@@ -41,7 +41,7 @@ transaction_remove_new_services() {
       done < <(docker ps -a --filter "label=com.docker.compose.project=${project}" --format '{{.ID}}')
       if [[ -n "$(docker ps -a --filter "label=com.docker.compose.project=${project}" \
         --format '{{.ID}}')" ]]; then
-        warn " · Compose 项目 ${project} 还有容器没能删除，为安全起见没有还原旧数据"
+        warn " · Compose проект ${project} Ещё контейнеры не удалены，Из соображений безопасности старые данные не восстановлены"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
@@ -60,11 +60,11 @@ transaction_restore_volumes() {
     if [[ "$existed" == "1" ]]; then
       if ! volume_clear_and_extract "$volume" "$(dirname "$rollback_file")" \
         "$(basename "$rollback_file")" 0; then
-        warn " · 数据卷 ${volume} 没能还原"
+        warn " · том данных ${volume} не удалось восстановить"
         rc=1
       fi
     elif docker volume inspect "$volume" >/dev/null 2>&1 && ! dm_quiet docker volume rm "$volume"; then
-      warn " · 本次新建的数据卷 ${volume} 没能删除"
+      warn " · Volume, созданные в этой сессии ${volume} не удалось удалить"
       rc=1
     fi
   done
@@ -86,26 +86,26 @@ transaction_restore_binds() {
       if root_exec test -e "$old" || root_exec test -L "$old"; then
         if root_exec test -e "$host" || root_exec test -L "$host"; then
           root_exec rm -rf "$host" || {
-            warn " · 无法移除本次恢复的绑定路径：$host"
+            warn " · Нельзя убрать bind-путь этой восстановления：$host"
             rc=1
             continue
           }
         fi
       elif root_exec test -e "$host" || root_exec test -L "$host"; then
-        # WAL 可能已写入但 rename 尚未发生，或本地失败处理已把旧路径移回。
+        # WAL возможно уже записано, но rename ещё не произошло，Или локальная обработка сбоя вернула старый путь。
         continue
       else
-        warn " · 目录 ${host} 和它的备份都找不到了"
+        warn " · каталог ${host} и его резервная копия не найдены"
         rc=1
         continue
       fi
       if ! root_exec mv "$old" "$host"; then
-        warn " · 绑定目录数据回滚失败：$host"
+        warn " · Сбой отката данных bind-каталога：$host"
         rc=1
       fi
     elif root_exec test -e "$host" || root_exec test -L "$host"; then
       root_exec rm -rf "$host" || {
-        warn " · 无法移除本次新建的绑定路径：$host"
+        warn " · Нельзя убрать новый bind-путь этой восстановления：$host"
         rc=1
       }
     fi
@@ -125,26 +125,26 @@ transaction_restore_standalones() {
       if [[ -n "$backup" ]] && transaction_container_exists "$backup"; then
         dm_quiet docker rm -f "$name" || true
         if ! rename_container_with_retry "$backup" "$name"; then
-          warn " · 旧容器 ${name} 没能改回原名，它现在叫 ${backup}"
+          warn " · прежний контейнер ${name} не удалось вернуть исходное имя，теперь называется ${backup}"
           rc=1
           continue
         fi
         restored_from_backup=1
       elif ! transaction_container_exists "$name"; then
-        warn " · 旧容器 ${name} 和它的备份都找不到了"
+        warn " · прежний контейнер ${name} и его резервная копия не найдены"
         rc=1
         continue
       fi
       if ((restored_from_backup == 1)); then
         network_file="${RESTORE_TRANSACTION_DIR}/standalone_networks/${name}.json"
         if ! restore_container_networks "$name" "$network_file"; then
-          warn " · 旧单容器网络恢复失败：$name"
+          warn " · Не удалось восстановить старую сеть одного контейнера：$name"
           rc=1
           continue
         fi
       fi
       if [[ "$restore_running" == "1" ]] && ! transaction_restore_container_state "$name" "$state"; then
-        warn " · 无法恢复旧单容器运行状态：$name ($state)"
+        warn " · Не удалось восстановить состояние одного старого контейнера：$name ($state)"
         rc=1
       fi
     fi
@@ -161,11 +161,11 @@ transaction_restore_compose() {
     rollback_dir="${RESTORE_TRANSACTION_DIR}/compose/${project}"
     if grep -Fxq "$project" "${RESTORE_TRANSACTION_DIR}/compose_replaced.list"; then
       if ! compose_restore_rollback "$project" "$rollback_dir" "$restore_running"; then
-        warn " · Compose 项目 ${project} 没能自动还原，还原资料在：${rollback_dir}"
+        warn " · Compose проект ${project} не удалось автоматически откатить，материалы отката в：${rollback_dir}"
         rc=1
       fi
     elif ! compose_restore_existing_states "$project" "$rollback_dir" "$restore_running"; then
-      warn " · Compose 原容器运行状态恢复失败：$project"
+      warn " · Compose Не удалось восстановить исходное состояние контейнера：$project"
       rc=1
     fi
   done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
@@ -178,7 +178,7 @@ transaction_restore_shared() {
   while IFS=$'\t' read -r name state; do
     [[ -n "$name" ]] || continue
     if ! transaction_restore_container_state "$name" "$state"; then
-      warn " · 无法恢复共享挂载容器状态：$name ($state)"
+      warn " · Не удалось восстановить состояние контейнера с общим mount：$name ($state)"
       rc=1
     fi
   done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
@@ -194,7 +194,7 @@ transaction_cleanup_artifacts() {
       [[ -n "$backup" ]] || continue
       if ! dm_quiet docker rm -f "$backup"; then
         if ! docker info >/dev/null 2>&1 || transaction_container_exists "$backup"; then
-          warn " · 用于还原的旧容器 ${backup} 没能删除"
+          warn " · Старые контейнеры для отката ${backup} не удалось удалить"
           rc=1
         fi
       fi
@@ -210,7 +210,7 @@ transaction_cleanup_artifacts() {
         if ! dm_quiet docker image rm "$image"; then
           if ! docker info >/dev/null 2>&1 ||
             docker image inspect "$image" >/dev/null 2>&1; then
-            warn " · 无法清理 Compose 回滚镜像：$image"
+            warn " · невозможно очистить Compose откат образа：$image"
             rc=1
           fi
         fi
@@ -221,7 +221,7 @@ transaction_cleanup_artifacts() {
     while IFS=$'\t' read -r volume existed rollback_file; do
       [[ "$existed" == "1" ]] || continue
       if ! rm -f "$rollback_file"; then
-        warn " · 无法清理命名卷回滚包：$rollback_file"
+        warn " · Не удалось очистить пакет отката именованного volume：$rollback_file"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/volumes.tsv"
@@ -230,27 +230,27 @@ transaction_cleanup_artifacts() {
     while IFS=$'\t' read -r host had_old old; do
       [[ "$had_old" == "1" ]] || continue
       if ! root_exec rm -rf "$old"; then
-        warn " · 用于还原的旧目录 ${old} 没能删除"
+        warn " · Старые каталоги для отката ${old} не удалось удалить"
         rc=1
       fi
     done <"${RESTORE_TRANSACTION_DIR}/binds.tsv"
   fi
   if ! root_exec rm -rf "${RESTORE_TRANSACTION_DIR}/file_backups"; then
-    warn " · 临时备份文件没能删除：${RESTORE_TRANSACTION_DIR}/file_backups"
+    warn " · Временный файл резервной копии не удалён：${RESTORE_TRANSACTION_DIR}/file_backups"
     rc=1
   fi
 
-  # 清理失败时保留所有事务清单。提交后的 EXIT handler 会将该目录报告为
-  # FAILED_POST_COMMIT 的待清理资料，便于定位尚未删除的回滚点。
+  # При сбое очистки сохранить все списки транзакций。после фиксации EXIT handler Этот каталог будет отмечен как
+  # FAILED_POST_COMMIT материалы, ожидающие очистки，Чтобы найти ещё не удалённые точки отката。
   return "$rc"
 }
 
 transaction_rollback() {
   local name state project had_old services_quiet=1 data_ok=1 rc=0 preserve_compose=0
   ((TRANSACTION_ACTIVE == 1)) || return 0
-  warn "恢复失败，正在把服务和数据还原到恢复前的状态……"
+  warn "восстановление не удалось，Восстанавливаем службы и данные к состоянию до восстановления……"
 
-  # 提交阶段若某个共享写入者重启失败，先重新静默已经启动的写入者。
+  # Если на этапе commit не удалось перезапустить общего писателя，Сначала снова заглушить уже запущенных писателей。
   if [[ -f "${RESTORE_TRANSACTION_DIR}/shared.tsv" ]]; then
     while IFS=$'\t' read -r name state; do
       [[ -n "$name" ]] || continue
@@ -258,33 +258,33 @@ transaction_rollback() {
     done <"${RESTORE_TRANSACTION_DIR}/shared.tsv"
   fi
 
-  run_with_activity "自动回滚：停止并移除本次新服务" \
+  run_with_activity "автооткат：Остановить и удалить новые сервисы этой сессии" \
     transaction_remove_new_services || services_quiet=0
   if ((services_quiet == 1)); then
-    # 目标文件最后写入、但可能位于已替换 bind 内；严格按修改逆序回滚，
-    # 先撤销单文件覆盖，再整体换回 bind，最后恢复 volume。
-    run_with_activity "自动回滚：恢复被替换的配置文件" \
+    # Целевой файл записывается последним、Но может находиться в уже заменённом bind внутри；Откат строго в обратном порядке изменений，
+    # Сначала отменить перезапись одного файла，затем вернуть целиком bind，финальное восстановление volume。
+    run_with_activity "автооткат：Восстановить заменённые файлы конфигурации" \
       transaction_restore_files || data_ok=0
-    run_with_activity "自动回滚：恢复绑定目录数据" \
+    run_with_activity "автооткат：Восстановить данные bind-каталога" \
       transaction_restore_binds || data_ok=0
-    run_with_activity "自动回滚：恢复命名卷数据" \
+    run_with_activity "автооткат：восстановить данные именованного тома" \
       transaction_restore_volumes || data_ok=0
     ((data_ok == 1)) || rc=1
 
-    say "[进度] 自动回滚：恢复旧 Compose 项目"
+    say "[прогресс] автооткат：восстановить старое Compose проект"
     transaction_restore_compose "$data_ok" || rc=1
-    say "[进度] 自动回滚：恢复旧独立容器"
+    say "[прогресс] автооткат：восстановить старый отдельный контейнер"
     transaction_restore_standalones "$data_ok" || rc=1
     if ((data_ok == 1)); then
-      say "[进度] 自动回滚：恢复共享挂载写入者"
+      say "[прогресс] автооткат：Восстановить писателей общего mount"
       transaction_restore_shared || rc=1
     else
-      warn "数据回滚不完整，旧服务与共享写入者保持停止，请按回滚目录人工处理。"
+      warn "откат данных неполный，Старые службы и общие писатели остаются остановленными，Обработайте вручную по каталогу отката。"
     fi
   else
     rc=1
     data_ok=0
-    warn "新启动的容器没能全部停止，为安全起见没有还原旧数据，还原资料已全部保留，请人工处理。"
+    warn "Не все только что запущенные контейнеры остановились，Из соображений безопасности старые данные не восстановлены，Все материалы восстановления сохранены，обработайте вручную。"
   fi
 
   if ((rc == 0)); then
@@ -296,24 +296,24 @@ transaction_rollback() {
       fi
     done <"${RESTORE_TRANSACTION_DIR}/compose.tsv"
     if ((preserve_compose == 1)); then
-      # Compose 会把实际配置文件路径写入容器 labels。回滚后的容器仍引用这里的
-      # config.yml/images.yml，因此保留这些小文件，后续迁移才能再次建立回滚点。
+      # Compose Запишет в контейнер фактический путь к конфигу labels。Контейнеры после отката всё ещё ссылаются сюда
+      # config.yml/images.yml，Поэтому сохраняются эти небольшие файлы，Только так следующая миграция снова создаст точку отката。
       if ! transaction_cleanup_artifacts 1; then
-        warn "部分还原资料没能清理，已保留在：$RESTORE_TRANSACTION_DIR"
+        warn "Часть материалов восстановления не очищена，сохранено в：$RESTORE_TRANSACTION_DIR"
       fi
-      warn "新服务器上原来的服务和数据已经全部还原。"
-      warn "Compose 回滚配置需随旧容器保留：$RESTORE_TRANSACTION_DIR"
+      warn "Исходные службы и данные на новом сервере полностью восстановлены。"
+      warn "Compose Конфигурацию отката нужно сохранить вместе со старыми контейнерами：$RESTORE_TRANSACTION_DIR"
     else
       if transaction_cleanup_artifacts; then
         rm -rf "$RESTORE_TRANSACTION_DIR" ||
-          warn "已还原到恢复前的状态，但临时文件夹没能删除：$RESTORE_TRANSACTION_DIR"
+          warn "Откат к состоянию до восстановления，Но временную папку удалить не удалось：$RESTORE_TRANSACTION_DIR"
       else
-        warn "回滚已完成，但部分无用回滚资料未能清理：$RESTORE_TRANSACTION_DIR"
+        warn "откат завершён，Но часть ненужных материалов отката не очищена：$RESTORE_TRANSACTION_DIR"
       fi
-      warn "新服务器上原来的服务和数据已经全部还原。"
+      warn "Исходные службы и данные на новом сервере полностью восстановлены。"
     fi
   else
-    warn "自动回滚未完全成功，已保留回滚目录：$RESTORE_TRANSACTION_DIR"
+    warn "автооткат завершился не полностью，каталог отката сохранён：$RESTORE_TRANSACTION_DIR"
   fi
   TRANSACTION_ACTIVE=0
   transaction_release_lock
@@ -326,8 +326,8 @@ transaction_exit_handler() {
   trap - EXIT INT TERM
   restore_diagnostic_output
 
-  # RESTORE_COMMIT_STARTED 是唯一的不可逆提交点。它置位后绝不再回滚，即使
-  # TRANSACTION_ACTIVE 尚未来得及清零或清理过程中收到 INT/TERM。
+  # RESTORE_COMMIT_STARTED Единственная необратимая точка commit。После установки флага откат больше не выполняется，даже если
+  # TRANSACTION_ACTIVE Не успели обнулить или пришёл сигнал во время очистки INT/TERM。
   if ((RESTORE_COMMIT_STARTED == 1)); then
     transaction_release_lock || true
     if ((original_rc == 0)); then

@@ -1,4 +1,4 @@
-# 迁移包摘要、加密与解密。
+# сводка пакета миграции、шифрование и расшифровка。
 
 bundle_download_url() {
   printf '%s\n' "${1%%#*}"
@@ -70,7 +70,7 @@ bundle_hmac_sha256_file() {
   valid_hex_length "$mac_key" 64 || return 2
   valid_hex_length "$iv" 32 || return 2
   command -v openssl >/dev/null 2>&1 || return 127
-  # openssl enc 不提供 AEAD；使用独立密钥认证“版本 + IV + 密文”，并在解密前验证。
+  # openssl enc не предоставляется AEAD；Аутентификация отдельным ключом“версия + IV + шифротекст”，и проверить перед расшифровкой。
   digest="$({
     printf 'docker-migrate:%s\0%s\0' "$BUNDLE_ENCRYPTION_SCHEME" "${iv,,}"
     cat -- "$file"
@@ -86,8 +86,8 @@ bundle_file_digests() {
   valid_hex_length "$mac_key" 64 || return 2
   valid_hex_length "$iv" 32 || return 2
 
-  # Python 可在一次顺序读取中同时计算来源 SHA 与 encrypt-then-MAC 摘要。
-  # 它是可选加速路径；极简系统仍回退到现有 OpenSSL/SHA 工具，不影响可用性。
+  # Python За один последовательный проход можно вычислить источник SHA  и  encrypt-then-MAC сводка。
+  # Это необязательный ускоренный путь；На минимальных системах — по-прежнему использовать существующий OpenSSL/SHA утилита，не влияет на доступность。
   if command -v python3 >/dev/null 2>&1; then
     result="$(python3 -c '
 import hashlib
@@ -153,8 +153,8 @@ bundle_pack_encrypt_directory() {
   rm -f -- "$output"
 
   if command -v python3 >/dev/null 2>&1; then
-    # 压缩、加密、落盘和两个摘要在同一条流水线完成：不再生成明文 tar.gz，
-    # 密文也无需为了 HMAC/SHA 再从磁盘完整读取一次。
+    # сжатие、шифрование、Запись на диск и оба summary в одном пайплайне：больше не генерировать открытый текст tar.gz，
+    # для шифротекста также не нужно ради HMAC/SHA Ещё раз полностью прочитать с диска。
     if result="$(
       tar -C "$bundle_root" -cf - "$member" |
         progress_meter "$count_file" |
@@ -187,7 +187,7 @@ print(sha.hexdigest() + "\t" + mac.hexdigest())
       return "$rc"
     fi
   else
-    # 无 Python 时仍保留流式压缩加密和格式兼容，只在生成后回退为摘要扫描。
+    #  нет  Python Сохранить потоковое сжатие, шифрование и совместимость формата，После генерации откатиться к сканированию по digest。
     if tar -C "$bundle_root" -cf - "$member" |
       progress_meter "$count_file" |
       gzip_compress_stream |

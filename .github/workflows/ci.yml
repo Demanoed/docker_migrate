@@ -46,8 +46,8 @@ jobs:
         if: success() || failure()
         run: tests/end_to_end.sh
 
-  # 脚本声明支持 bash >= 4.0 与多种发行版：在这些环境里跑单元测试，
-  # 及早发现旧版 bash（如 4.0-4.3 下 set -u 与空数组）和 BusyBox 工具差异。
+  # Скрипт заявляет bash >= 4.0 и несколько дистрибутивов: здесь гоняем юнит-тесты,
+  # чтобы рано поймать старый bash (например set -u и пустые массивы в 4.0–4.3) и BusyBox.
   compat:
     runs-on: ubuntu-latest
     strategy:

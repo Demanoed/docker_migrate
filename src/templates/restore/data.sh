@@ -1,8 +1,8 @@
 volume_clear_and_extract() {
   local volume="$1" archive_dir="$2" archive_file="$3" prechecked="${4:-0}"
-  # 来自恢复入口的归档已经在停机前预检；本地回滚包仍须先验证再清空卷。
+  # Архив из точки восстановления уже проверен до остановки；Локальный пакет отката: сначала проверка, потом очистка volume。
   [[ "$prechecked" == "1" ]] || archive_members_safe "${archive_dir}/${archive_file}" || return 1
-  printf '清空并解压命名卷：%s（归档：%s）\n' "$volume" "$archive_file" >&2
+  printf 'Очистить и распаковать именованный volume：%s（архив：%s）\n' "$volume" "$archive_file" >&2
   if ! archive_normalized_stream "${archive_dir}/${archive_file}" |
     docker run --rm -i --read-only --network none \
       --security-opt no-new-privileges --cap-drop MKNOD \
@@ -23,7 +23,7 @@ restore_volume_exact() {
   [[ "$prechecked" == "1" ]] || archive_members_safe "${archive_dir}/${archive_file}" || return 1
   mkdir -p "$rollback_dir"
   if ((existed == 1)); then
-    printf '先备份新服务器上原有的数据卷：%s\n' "$volume" >&2
+    printf 'Сначала резервная копия прежних volume на новом сервере：%s\n' "$volume" >&2
     if ! docker run --rm \
       -v "${volume}:/from:ro" \
       -v "${rollback_dir}:/rollback" \
@@ -32,8 +32,8 @@ restore_volume_exact() {
     fi
   fi
 
-  # Write-ahead：清空卷之前先持久化回滚记录。即使此后收到 TERM，EXIT trap
-  # 也能知道该卷必须恢复；日志写入失败时目标数据仍未改动。
+  # Write-ahead：Перед очисткой volume — сохранить запись отката。даже если после этого получить TERM，EXIT trap
+  # Также понятно, что volume нужно восстановить；При сбое записи лога целевые данные ещё не изменены。
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
     printf '%s\t%s\t%s\n' "$volume" "$existed" "${rollback_dir}/${rollback_file}" \
       >>"${RESTORE_TRANSACTION_DIR}/volumes.tsv" || return 1
@@ -46,9 +46,9 @@ restore_volume_exact() {
     return 0
   fi
 
-  warn " 数据卷 ${volume} 恢复失败，正在还原原来的数据"
+  warn " том данных ${volume} восстановление не удалось，Восстанавливаются исходные данные"
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
-    # 全局事务持有回滚包；不要提前删除，让统一回滚按确定顺序处理。
+    # Глобальная транзакция держит пакет отката；не удалять заранее，Единый откат обрабатывает в фиксированном порядке。
     return 1
   fi
   if ((existed == 1)); then
@@ -61,13 +61,13 @@ restore_volume_exact() {
 }
 
 restore_data_with_diagnostics() {
-  # RESTORE_ACTIVE_DATA_LOG 必须是全局变量：bash 4.0/4.1 在函数内 exit 时会先
-  # 撤销 local 再执行 EXIT trap，trap 将读不到日志路径。
+  # RESTORE_ACTIVE_DATA_LOG должна быть глобальной переменной：bash 4.0/4.1 внутри функции exit сначала при
+  # отменить local затем выполнить EXIT trap，trap Путь к логу будет недоступен。
   local label="$1" logfile rc
   shift
-  # 有运行日志时，数据操作的输出直接追加进去；失败原因由调用方统一说明。
+  # когда есть журнал работы，Вывод операций с данными дописывать напрямую；Причину сбоя описывает вызывающая сторона。
   if [[ -n "${DM_LOG_FILE:-}" ]]; then
-    log_line "开始：${label}"
+    log_line "старт：${label}"
     RESTORE_ACTIVE_DATA_LOG="$DM_LOG_FILE"
     if "$@" >>"$DM_LOG_FILE" 2>&1; then
       RESTORE_ACTIVE_DATA_LOG=""
@@ -76,13 +76,13 @@ restore_data_with_diagnostics() {
       rc=$?
     fi
     RESTORE_ACTIVE_DATA_LOG=""
-    log_line "失败：${label}（退出码 ${rc}）"
+    log_line "сбой：${label}（код выхода ${rc}）"
     return "$rc"
   fi
-  # 日志置于迁移包旁，不混入包内校验清单，也不随事务回滚点一起删除。
-  # mktemp + umask 077 防止覆盖已有路径或泄露数据库文件信息。
+  # Лог рядом с пакетом миграции，Не смешивать с контрольным списком внутри пакета，И не удаляется вместе с точкой отката транзакции。
+  # mktemp + umask 077 Чтобы не перезаписать существующие пути и не раскрыть файлы БД。
   logfile="$(mktemp "${BUNDLE_DIR}/../docker-migrate-data.XXXXXX")" || {
-    warn "无法创建恢复诊断日志，尚未执行：$label"
+    warn "Не удалось создать диагностический лог восстановления，ещё не выполнено：$label"
     return 1
   }
   RESTORE_ACTIVE_DATA_LOG="$logfile"
@@ -94,19 +94,19 @@ restore_data_with_diagnostics() {
     rc=$?
   fi
   RESTORE_ACTIVE_DATA_LOG=""
-  printf '\n[错误详情] %s（退出码：%s）\n' "$label" "$rc" >&2
+  printf '\n[подробности ошибки] %s（код выхода：%s）\n' "$label" "$rc" >&2
   tail -n 20 "$logfile" >&2
-  printf '详细日志：%s\n' "$logfile" >&2
+  printf 'подробный журнал：%s\n' "$logfile" >&2
   return "$rc"
 } 202>&1 203>&2
 
 restore_diagnostic_output() {
-  # 数据操作中收到信号时，EXIT trap 仍处于日志重定向内。切回调用前的
-  # 输出，确保手动恢复模式下也能看见回滚进度和最终结果。
+  # При получении сигнала во время работы с данными，EXIT trap Всё ещё внутри перенаправления лога。вернуться к состоянию до вызова
+  # вывод，Чтобы в ручном режиме восстановления тоже были видны прогресс отката и итог。
   if [[ -n "${RESTORE_ACTIVE_DATA_LOG:-}" ]]; then
     exec 1>&202 2>&203
     [[ "$RESTORE_ACTIVE_DATA_LOG" == "${DM_LOG_FILE:-}" ]] ||
-      printf '详细日志：%s\n' "$RESTORE_ACTIVE_DATA_LOG" >&2
+      printf 'подробный журнал：%s\n' "$RESTORE_ACTIVE_DATA_LOG" >&2
   fi
 }
 
@@ -133,8 +133,8 @@ restore_bind_exact() {
   root_exec mkdir -p "$parent" || return 1
   root_exec rm -rf "$stage" "$old" || return 1
   root_exec mkdir -p "$stage" || return 1
-  # 结构预检保证成员不穿过链接写入；仅目标 staging 可写，容器根只读。
-  printf '解压绑定目录：%s（归档：%s）\n' "$host" "$archive" >&2
+  # Структурный префлайт: члены не должны писать через symlink；только цель staging записываемый，корень контейнера только для чтения。
+  printf 'распаковать bind-каталог：%s（архив：%s）\n' "$host" "$archive" >&2
   if ! archive_normalized_stream "$archive" |
     docker run --rm -i --read-only --network none \
       --security-opt no-new-privileges --cap-drop MKNOD \
@@ -145,21 +145,21 @@ restore_bind_exact() {
   fi
   staged="${stage}/${host#/}"
   if ! root_exec test -e "$staged" && ! root_exec test -L "$staged"; then
-    warn "归档中缺少绑定目录：$host"
+    warn "В архиве нет bind-каталога：$host"
     root_exec rm -rf "$stage" || true
     return 1
   fi
-  # bind 根本身若是链接，移动出 staging 后其相对语义会改变；拒绝这种歧义结构。
+  # bind если корень — ссылка，переместить из staging После этого относительная семантика изменится；Отклонить такую неоднозначную структуру。
   if root_exec test -L "$staged"; then
-    warn "拒绝使用符号链接作为绑定目录根：$host"
+    warn "Отклонять symlink в качестве корня bind-каталога：$host"
     root_exec rm -rf "$stage" || true
     return 1
   fi
   if root_exec test -e "$host" || root_exec test -L "$host"; then
     had_old=1
   fi
-  # Write-ahead：rename 旧路径之前先记下旧路径位置。回滚会以 old 是否存在
-  # 判断 rename 是否已经发生，因此“已记日志但尚未改动”也是安全状态。
+  # Write-ahead：rename Перед старым путём запомнить его позицию。откат будет old существует ли
+  # определение rename уже произошло ли，поэтому“Записано в лог, изменений пока нет”тоже безопасное состояние。
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
     printf '%s\t%s\t%s\n' "$host" "$had_old" "$old" \
       >>"${RESTORE_TRANSACTION_DIR}/binds.tsv" || {
@@ -184,8 +184,8 @@ restore_bind_exact() {
   fi
 }
 
-# 源端 bind 是软链接时，数据已恢复到真实路径；在原路径重建同一个链接，
-# 让容器按原挂载路径看到数据。新建的链接登记进 binds.tsv，回滚时删除。
+# исходная сторона bind если это симлинк，Данные восстановлены по реальному пути；Восстановить ту же ссылку по исходному пути，
+# Чтобы контейнер видел данные по прежнему mount。Новую ссылку зарегистрировать в binds.tsv，удалить при откате。
 restore_bind_link() {
   local link="$1" host="$2" current
   [[ -n "$link" ]] || return 0
@@ -195,11 +195,11 @@ restore_bind_link() {
     current="$(root_exec readlink -f "$link" 2>/dev/null || true)"
     [[ -z "$current" || "$current" != "$(root_exec readlink -f "$host" 2>/dev/null || true)" ]] ||
       return 0
-    warn " 新服务器上已有同名软链接 ${link}，但它指向 ${current:-未知}（应该指向 ${host}）"
+    warn " На новом сервере уже есть одноимённый symlink ${link}，но он указывает на ${current:-неизвестно}（должен указывать на ${host}）"
     return 1
   fi
   if root_exec test -e "$link"; then
-    warn " 新服务器上的 ${link} 已存在且不是软链接，无法让它指向迁移过来的目录 ${host}"
+    warn " на новом сервере ${link} Уже существует и не является символьной ссылкой，Нельзя направить на перенесённый каталог ${host}"
     return 1
   fi
   if [[ -n "${RESTORE_TRANSACTION_DIR:-}" ]]; then
@@ -209,8 +209,8 @@ restore_bind_link() {
   root_exec ln -s "$host" "$link"
 }
 
-# 按预检时的选择跳过的项目或容器所独占的数据卷与目录（每行“volume<TAB>名称”
-# 或“bind<TAB>路径”）。与其他容器共用的数据照常恢复。
+# Тома и каталоги, занятые проектами или контейнерами, пропущенными по выбору на префлайте（каждая строка“volume<TAB>имя”
+#  или “bind<TAB>путь”）。Общие с другими контейнерами данные восстанавливаются как обычно。
 restore_skipped_mounts() {
   decisions_present || return 0
   jq -rs --slurpfile d "$DM_RESTORE_DECISIONS" '

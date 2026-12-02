@@ -24,11 +24,11 @@ dm_capture_command() {
 }
 
 if [[ ! -f "$META" ]]; then
-  error_user "迁移包缺少容器 __NAME__ 的配置文件" "请在旧服务器重新运行备份"
+  error_user "в пакете миграции нет контейнера __NAME__ файл конфигурации" "заново создайте резервную копию на исходном сервере"
   exit 1
 fi
 if ! command -v jq >/dev/null 2>&1; then
-  error_user "恢复容器 __NAME__ 需要 jq" "安装 jq 后重试"
+  error_user "восстановить контейнеры __NAME__ нужно jq" "установка jq затем повторите"
   exit 1
 fi
 
@@ -53,8 +53,8 @@ resolve_container_mode() {
       return 0
     fi
   done
-  log_line "依附的容器 ${ref:0:12} 不在迁移包中"
-  fail_reason "依附的容器 ${ref:0:12} 不在迁移包中" "请在旧服务器把它和依附它的容器一起迁移"
+  log_line "зависимый контейнер ${ref:0:12} нет в пакете миграции"
+  fail_reason "зависимый контейнер ${ref:0:12} нет в пакете миграции" "На старом сервере перенесите его вместе с зависимыми контейнерами"
   printf '%s\n' "$mode"
 }
 
@@ -69,7 +69,7 @@ decode_base64() {
 name="$(jq -r '.[0].Name | ltrimstr("/")' "$META")"
 image="$(jq -r '.[0].Config.Image' "$META")"
 if [[ -z "$name" || -z "$image" || "$image" == "null" ]]; then
-  error_user "容器 __NAME__ 的配置文件无效" "请在旧服务器重新运行备份"
+  error_user "контейнер __NAME__ недействительный файл конфигурации" "заново создайте резервную копию на исходном сервере"
   exit 1
 fi
 
@@ -92,19 +92,19 @@ disconnect_container_networks() {
 
 restore_previous_container() {
   ((replacement_active == 1)) || return 0
-  log_line "新容器 ${name} 未能通过验证，删除它并还原旧容器"
+  log_line "новый контейнер ${name} проверка не пройдена，Удалить и откатить старые контейнеры"
   dm_quiet docker rm -f "$name" || true
   if ((transaction_mode == 1)); then
-    # 数据必须先由主恢复脚本回滚；旧容器在那之后才会改回原名并恢复状态。
+    # Данные сначала откатывает главный скрипт восстановления；Старый контейнер вернёт прежнее имя и состояние только после этого。
     replacement_active=0
     return 0
   fi
   if ! rename_container_with_retry "$replacement_backup_name" "$name"; then
-    warn_user "旧容器自动还原失败，它目前的名称是 ${replacement_backup_name}"
+    warn_user "Автоматический откат старых контейнеров не удался，его текущее имя ${replacement_backup_name}"
     return 1
   fi
   if ! restore_container_networks "$name" "$replacement_networks_file"; then
-    warn_user "旧容器 ${name} 已改回原名，但网络没有完全重新连接"
+    warn_user "прежний контейнер ${name} исходное имя восстановлено，Но сеть восстановлена не полностью"
     return 1
   fi
   case "$replacement_original_state" in
@@ -117,7 +117,7 @@ restore_previous_container() {
       ;;
   esac
   replacement_active=0
-  log_line "旧容器已还原：${name}"
+  log_line "старый контейнер восстановлен：${name}"
 }
 
 replacement_exit_handler() {
@@ -134,10 +134,10 @@ replacement_exit_handler() {
 trap replacement_exit_handler EXIT
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
-  detail "镜像 ${image} 不在本机，先在线拉取（此时还没有改动已有容器）"
-  DM_PROGRESS_HINT="正在从镜像仓库下载，网络较慢时可能需要几分钟" \
-    run_with_activity "拉取镜像 ${image}" dm_quiet docker pull "$image" || {
-    fail_with_output "容器 ${name} 的镜像 ${image} 拉取失败（已有容器保持不变）" "$(log_tail_text 10)"
+  detail "образ ${image} не на этой машине，сначала скачать онлайн（Существующие контейнеры ещё не изменены）"
+  DM_PROGRESS_HINT="Загрузка из реестра образов，при медленной сети может занять несколько минут" \
+    run_with_activity "загрузка образа ${image}" dm_quiet docker pull "$image" || {
+    fail_with_output "контейнер ${name} образ ${image} сбой загрузки（существующие контейнеры не меняются）" "$(log_tail_text 10)"
     exit 1
   }
 fi
@@ -151,11 +151,11 @@ if docker container inspect "$name" >/dev/null 2>&1; then
   fi
   case "${RESTORE_EXISTING:-replace}" in
     replace)
-      detail "新服务器已有同名容器 ${name}，替换它以恢复完整配置（失败时会还原）"
+      detail "На новом сервере уже есть контейнер с таким именем ${name}，Заменить его, чтобы восстановить полную конфигурацию（при сбое будет откат）"
       replacement_original_state="$existing_state"
       replacement_backup_name="${name}.docker-migrate-backup-$$"
       if docker container inspect "$replacement_backup_name" >/dev/null 2>&1; then
-        error_user "回滚用的容器名 ${replacement_backup_name} 已被占用" "删除或重命名这个容器后重试"
+        error_user "имя контейнера для отката ${replacement_backup_name} уже занят" "Удалите или переименуйте этот контейнер и повторите"
         exit 1
       fi
       if ((transaction_mode == 1)); then
@@ -166,43 +166,43 @@ if docker container inspect "$name" >/dev/null 2>&1; then
       fi
       if ! docker inspect "$name" | jq '.[0].NetworkSettings.Networks // {}' \
         >"$replacement_networks_file"; then
-        error_user "无法记录已有容器 ${name} 的网络配置（已有容器保持不变）"
+        error_user "Не удалось зафиксировать существующие контейнеры ${name} сетевая конфигурация（существующие контейнеры не меняются）"
         exit 1
       fi
       if ((transaction_mode == 1)); then
-        # Write-ahead：旧容器 rename 前先登记回滚名称；登记失败时尚未改动目标。
+        # Write-ahead：прежний контейнер rename Сначала зарегистрировать имена для отката；При сбое регистрации цель ещё не тронута。
         printf '%s\t%s\t%s\n' "$name" "$replacement_backup_name" "$replacement_original_state" \
           >>"${RESTORE_TRANSACTION_DIR}/standalone_backups.tsv" || exit 1
       fi
       [[ "$existing_state" == "paused" ]] && dm_quiet docker unpause "$name" || true
       case "$existing_state" in
         running | restarting | paused)
-          run_with_activity "停止已有容器 ${name}" dm_quiet docker stop "$name" || {
-            fail_with_output "无法停止已有容器 ${name}（它保持不变）" "$(log_tail_text 10)"
+          run_with_activity "остановить существующий контейнер ${name}" dm_quiet docker stop "$name" || {
+            fail_with_output "Не удалось остановить существующие контейнеры ${name}（оно не изменяется）" "$(log_tail_text 10)"
             exit 1
           }
           ;;
       esac
       dm_quiet docker rename "$name" "$replacement_backup_name" || {
-        fail_with_output "无法先备份已有容器 ${name}（它保持不变）" "$(log_tail_text 10)"
+        fail_with_output "Не удалось сначала сделать резервную копию существующих контейнеров ${name}（оно не изменяется）" "$(log_tail_text 10)"
         exit 1
       }
       replacement_active=1
       if ! disconnect_container_networks "$replacement_backup_name" "$replacement_networks_file"; then
-        fail_with_output "无法释放已有容器 ${name} 占用的网络地址" "$(log_tail_text 10)"
+        fail_with_output "Не удалось освободить существующие контейнеры ${name} занятый сетевой адрес" "$(log_tail_text 10)"
         exit 1
       fi
       ;;
     skip)
-      warn_user "容器 ${name} 已存在，按 RESTORE_EXISTING=skip 保持不变"
+      warn_user "контейнер ${name} уже существует，по RESTORE_EXISTING=skip без изменений"
       exit 0
       ;;
     fail)
-      error_user "容器 ${name} 已存在（RESTORE_EXISTING=fail 不允许替换）" "删除这个容器，或改用 RESTORE_EXISTING=replace"
+      error_user "контейнер ${name} уже существует（RESTORE_EXISTING=fail замена запрещена）" "удалить этот контейнер，или используйте RESTORE_EXISTING=replace"
       exit 1
       ;;
     *)
-      error_user "RESTORE_EXISTING 的值无效：${RESTORE_EXISTING}" "可用的值是 replace、skip 或 fail"
+      error_user "RESTORE_EXISTING  недопустимое значение ：${RESTORE_EXISTING}" "допустимые значения replace、skip  или  fail"
       exit 1
       ;;
   esac
@@ -219,9 +219,9 @@ cmd_args=()
 
 mapfile -t entrypoint < <(jq -r '.[0].Config.Entrypoint[]?' "$META")
 mapfile -t cmd < <(jq -r '.[0].Config.Cmd[]?' "$META")
-# docker run --entrypoint 只能写一段：多段的入口（如 dumb-init -- entrypoint.sh）
-# 会被拆进命令里，配置就和原来不一样了，镜像更新后命令也会被固定住。
-# 和镜像默认值相同的部分不传，由镜像自己提供。
+# docker run --entrypoint можно записать только один фрагмент：точка входа для нескольких сегментов（например dumb-init -- entrypoint.sh）
+# будет разбито в команде，Конфигурация уже не совпадает с исходной，После обновления образа команда тоже фиксируется。
+# Части, совпадающие с дефолтом образа, не передавать，предоставляется самим образом。
 image_entry_cmd="$(docker image inspect "$image" 2>/dev/null |
   jq -c '.[0].Config | [.Entrypoint // [], .Cmd // []]' 2>/dev/null || echo null)"
 container_entry_cmd="$(jq -c '.[0].Config | [.Entrypoint // [], .Cmd // []]' "$META")"
@@ -248,9 +248,9 @@ user="$(jq -r '.[0].Config.User // empty' "$META")"
 workdir="$(jq -r '.[0].Config.WorkingDir // empty' "$META")"
 [[ -n "$workdir" ]] && args+=(-w "$workdir")
 
-# 共享 host 或其他容器的网络命名空间时，hostname、DNS、hosts 与端口都继承自
-# 宿主机/被依附容器：inspect 里记录的是对方的值，再传给 docker run 会被拒绝
-# （conflicting options: hostname and the network mode）或在新服务器上失真。
+# общий host Или в network namespace другого контейнера，hostname、DNS、hosts и порты наследуются от
+# хост/зависимый контейнер：inspect Там записано значение с другой стороны，передать далее docker run будет отклонено
+# （conflicting options: hostname and the network mode）Или искажение на новом сервере。
 raw_network_mode="$(jq -r '.[0].HostConfig.NetworkMode // empty' "$META")"
 netns_shared=""
 case "$raw_network_mode" in
@@ -288,11 +288,11 @@ jq -e '.[0].HostConfig.Privileged == true' "$META" >/dev/null 2>&1 && args+=(--p
 jq -e '.[0].HostConfig.ReadonlyRootfs == true' "$META" >/dev/null 2>&1 && args+=(--read-only)
 jq -e '.[0].HostConfig.Init == true' "$META" >/dev/null 2>&1 && args+=(--init)
 
-# --- 设备映射: --device ---
+# --- отображение устройств: --device ---
 mapfile -t devices < <(jq -r '.[0].HostConfig.Devices[]? | "\(.PathOnHost):\(.PathInContainer)\(if .CgroupPermissions then ":\(.CgroupPermissions)" else "" end)"' "$META")
 for d in "${devices[@]}"; do args+=(--device "$d"); done
 
-# --- 资源限制: --memory, --cpus, --shm-size ---
+# --- лимиты ресурсов: --memory, --cpus, --shm-size ---
 shm_size="$(jq -r '.[0].HostConfig.ShmSize // 0' "$META")"
 if [[ "$shm_size" != "0" && "$shm_size" != "null" ]]; then args+=(--shm-size "${shm_size}b"); fi
 
@@ -329,7 +329,7 @@ cpuset_mems="$(jq -r '.[0].HostConfig.CpusetMems // empty' "$META")"
 oom_kill_disable="$(jq -r '.[0].HostConfig.OomKillDisable // false' "$META")"
 [[ "$oom_kill_disable" == "true" ]] && args+=(--oom-kill-disable)
 
-# --- 命名空间模式: --pid, --ipc, --uts ---
+# --- режим namespace: --pid, --ipc, --uts ---
 pid_mode="$(jq -r '.[0].HostConfig.PidMode // empty' "$META")"
 if [[ -n "$pid_mode" && "$pid_mode" != "null" ]]; then
   pid_mode="$(resolve_container_mode "$pid_mode")"
@@ -347,10 +347,10 @@ if [[ -n "$uts_mode" && "$uts_mode" != "null" && "$uts_mode" != "default" ]]; th
   args+=(--uts "$uts_mode")
 fi
 
-# --- 健康检查: 正确区分 NONE / CMD / CMD-SHELL ---
-# 镜像（含 docker commit 生成的快照镜像）已带有相同的健康检查时不再传参：
-# docker run 只能表达 CMD-SHELL，把 exec 形式的 CMD 改写成 shell 形式会让
-# 没有 /bin/sh 的镜像（如 distroless）健康检查永远失败。
+# --- healthcheck: корректно различать NONE / CMD / CMD-SHELL ---
+# образ（содержит docker commit сгенерированный снимок-образ）Если уже тот же healthcheck — параметры не передавать：
+# docker run может выражать только CMD-SHELL， exec в форме CMD переписать как shell форма приведёт к
+# нет /bin/sh образ（например distroless）Health check всегда падает。
 hc_kind="$(jq -r '.[0].Config.Healthcheck.Test[0] // empty' "$META" 2>/dev/null || true)"
 meta_hc="$(jq -cS '.[0].Config.Healthcheck // null' "$META" 2>/dev/null || echo null)"
 image_hc="$(docker image inspect "$image" 2>/dev/null | jq -cS '.[0].Config.Healthcheck // null' 2>/dev/null || echo null)"
@@ -363,7 +363,7 @@ elif [[ "$hc_kind" == "CMD" || "$hc_kind" == "CMD-SHELL" ]]; then
     hc_test="$(jq -r '.[0].Config.Healthcheck.Test[1] // empty' "$META")"
   else
     hc_test="$(jq -r '.[0].Config.Healthcheck.Test[1:] | map(@sh) | join(" ")' "$META")"
-    warn_user "容器 ${name} 的健康检查改写为 shell 形式（镜像需要包含 /bin/sh）：${hc_test}"
+    warn_user "контейнер ${name} health check переписан как shell форма（образ должен содержать /bin/sh）：${hc_test}"
   fi
   hc_interval="$(jq -r '.[0].Config.Healthcheck.Interval // 30000000000' "$META")"
   hc_timeout="$(jq -r '.[0].Config.Healthcheck.Timeout // 30000000000' "$META")"
@@ -380,7 +380,7 @@ elif [[ "$hc_kind" == "CMD" || "$hc_kind" == "CMD-SHELL" ]]; then
   fi
 fi
 
-# --- runtime: --runtime (例如 nvidia) ---
+# --- runtime: --runtime (например nvidia) ---
 runtime="$(jq -r '.[0].HostConfig.Runtime // empty' "$META")"
 if [[ -n "$runtime" && "$runtime" != "null" && "$runtime" != "runc" ]]; then
   args+=(--runtime "$runtime")
@@ -431,11 +431,11 @@ if [[ "$publish_all" == "true" && -z "$netns_shared" ]]; then
   args+=(-P)
 fi
 
-# 关键修复：稳健还原 PortBindings。
-# 旧脚本在 HostPort 为空或 IPv6 HostIp 场景下容易生成无效 -p；这里跳过空 HostPort，并给 IPv6 加 []。
+# критическое исправление：надёжное восстановление PortBindings。
+# старый скрипт в HostPort пустое или IPv6 HostIp В таком сценарии легко получить недействительный -p；здесь пропускать пустые HostPort，и задать IPv6 добавить []。
 port_bindings=()
-# host 网络下端口直接暴露在宿主机，container 网络下端口属于被依附容器；
-# 两种模式都不能（也无需）再 -p 发布。
+# host Порт в сети напрямую на хосте，container Порт в сети принадлежит зависимому контейнеру；
+# оба режима не могут（также не требуется） снова  -p выпуск。
 if [[ -z "$netns_shared" ]]; then
   mapfile -t port_bindings < <(jq -r '.[0].HostConfig.PortBindings // {} | to_entries[]? | .key as $c | .value[]? | "\(.HostIp // "")|\(.HostPort // "")|\($c)"' "$META")
 fi
@@ -446,22 +446,22 @@ for p in "${port_bindings[@]}"; do
   host_port="${rest%%|*}"
   cont_port="${rest#*|}"
 
-  # 空 HostPort 是 Docker 随机端口分配（如 -p 80 或 -p 0.0.0.0::80），保留空 HostPort 让 Docker 重新随机分配
+  # пусто HostPort   Docker случайное назначение порта（например -p 80  или  -p 0.0.0.0::80），сохранить пустым HostPort   Docker заново назначить случайно
   [[ -z "$cont_port" ]] && continue
 
-  # 迁移前预检中选择了换端口或不对外开放时，按选择调整。
+  # Когда на префлайте выбран другой порт или отказ от внешнего доступа，скорректировать по выбору。
   if [[ -n "$host_port" ]] &&
     decided_port="$(decision_port "$name" "$host_ip" "$host_port" "${cont_port%%/*}" "$([[ "$cont_port" == */* ]] && echo "${cont_port#*/}" || echo tcp)")"; then
     if [[ -z "$decided_port" ]]; then
-      detail "端口 ${host_port} 按预检时的选择不再对外开放"
+      detail "порт ${host_port} По выбору префлайта — без внешнего доступа"
       continue
     fi
-    detail "端口按预检时的选择改为：${host_port} -> ${decided_port}"
+    detail "Порт по выбору префлайта изменён на：${host_port} -> ${decided_port}"
     host_port="$decided_port"
   fi
 
   if [[ -z "$host_port" || "$host_port" == "null" ]]; then
-    # 随机端口：格式为 -p [ip::]containerPort[/proto]
+    # случайный порт：формат: -p [ip::]containerPort[/proto]
     host_port=""
   fi
 
@@ -476,7 +476,7 @@ for p in "${port_bindings[@]}"; do
   fi
   args+=(-p "$port_binding")
   published_ports+=("$port_binding")
-  detail "端口映射：${host_ip:-0.0.0.0}:${host_port} -> ${cont_port}"
+  detail "отображение портов：${host_ip:-0.0.0.0}:${host_port} -> ${cont_port}"
 done
 
 mapfile -t mounts < <(jq -r '.[0].Mounts[]? | @base64' "$META")
@@ -498,8 +498,8 @@ for m in "${mounts[@]}"; do
   opts=()
   if [[ -n "$mode" && "$mode" != "null" ]]; then
     IFS=',' read -r -a mode_parts <<<"$mode"
-    # Mode 里的 ro/rw 与 RW 字段重复；读写属性统一由 RW 决定，否则会生成
-    # Docker 拒绝的 ro,ro。
+    # Mode  в  ro/rw  и  RW дублирование поля；атрибуты чтения/записи единообразно задаются RW решение，иначе будет создан
+    # Docker отклонённое ro,ro。
     for part in "${mode_parts[@]}"; do
       case "$part" in "" | ro | rw) ;; *) opts+=("$part") ;; esac
     done
@@ -529,12 +529,12 @@ fi
 
 if [[ "$primary_net" != "bridge" && "$primary_net" != "host" &&
   "$primary_net" != "none" && "$primary_net" != container:* ]]; then
-  # 只还原用户显式指定的静态 IP（IPAMConfig）。Docker 动态分配的地址若被
-  # 固定下来，会与目标端同网络的其他容器冲突，也改变了原有配置。
+  # Восстанавливать только явно указанные static-привязки IP（IPAMConfig）。Docker Если динамически назначенный адрес
+  # зафиксировать，Конфликт с другими контейнерами в той же сети на целевой стороне，Также изменена исходная конфигурация。
   primary_ip="$(jq -r --arg n "$primary_net" '.[0].NetworkSettings.Networks[$n].IPAMConfig.IPv4Address // empty' "$META")"
   primary_ip6="$(jq -r --arg n "$primary_net" '.[0].NetworkSettings.Networks[$n].IPAMConfig.IPv6Address // empty' "$META")"
   if decision_auto_ip "$name" "$primary_net"; then
-    detail "网络 ${primary_net} 中按预检时的选择改为自动分配 IP"
+    detail "сеть ${primary_net} По выбору префлайта — auto-assign IP"
     primary_ip=""
     primary_ip6=""
   fi
@@ -562,13 +562,13 @@ run_output="$(cat "$run_log")"
 rm -f "$run_log"
 
 if [[ $run_rc -ne 0 ]]; then
-  log_line "容器 ${name} 创建失败（退出码 ${run_rc}）：${run_output}"
-  ((${#published_ports[@]} == 0)) || log_line "本次尝试绑定的端口：${published_ports[*]}"
-  fail_with_output "容器 ${name} 创建失败" "$run_output"
+  log_line "контейнер ${name} создание не удалось（код выхода ${run_rc}）：${run_output}"
+  ((${#published_ports[@]} == 0)) || log_line "Порт, к которому привязывались в этой попытке：${published_ports[*]}"
+  fail_with_output "контейнер ${name} создание не удалось" "$run_output"
   exit "$run_rc"
 fi
 
-# 连接额外网络。
+# подключить дополнительную сеть。
 network_restore_failed=0
 if [[ "$network_mode" != "host" && "$network_mode" != "none" && "$network_mode" != container:* ]]; then
   mapfile -t net_entries < <(jq -r '.[0].NetworkSettings.Networks | to_entries[]? | @base64' "$META")
@@ -591,8 +591,8 @@ if [[ "$network_mode" != "host" && "$network_mode" != "none" && "$network_mode" 
     fi
     dm_quiet docker network connect "${conn_args[@]}" "$net_name" "$name" || {
       network_restore_failed=1
-      fail_with_output "容器 ${name} 无法连接网络 ${net_name}" "$(log_tail_text 10)" \
-        "macvlan、ipvlan、overlay 网络需要先在新服务器手动创建"
+      fail_with_output "контейнер ${name} не удаётся подключиться к сети ${net_name}" "$(log_tail_text 10)" \
+        "macvlan、ipvlan、overlay Сеть нужно сначала создать вручную на новом сервере"
     }
   done
 fi
@@ -600,15 +600,15 @@ if ((network_restore_failed == 1)); then
   exit 1
 fi
 
-# 运行中的源容器必须通过启动验证，避免“docker run -d 成功但进程随即退出”后
-# 过早删除旧容器。显式 healthcheck 沿用完整健康等待；没有 healthcheck 时要求
-# 容器在一个短暂窗口内持续为 running。
+# Работающие исходные контейнеры должны пройти проверку запуска，чтобы избежать“docker run -d Успех, но процесс сразу завершился” после 
+# преждевременное удаление старого контейнера。явно healthcheck Сохранить полное ожидание health；нет healthcheck требуется при
+# Контейнер в коротком окне продолжает работать running。
 health_kind="$(jq -r '.[0].Config.Healthcheck.Test[0] // empty' "$META" 2>/dev/null || true)"
 if [[ "$original_running" == "true" &&
   ("$health_kind" == "CMD" || "$health_kind" == "CMD-SHELL") ]]; then
   health_timeout="${RESTORE_HEALTH_TIMEOUT:-60}"
   if ! [[ "$health_timeout" =~ ^[1-9][0-9]*$ ]] || ((health_timeout > 3600)); then
-    error_user "RESTORE_HEALTH_TIMEOUT 的值无效：$health_timeout" "请设置为 1 到 3600 之间的秒数"
+    error_user "RESTORE_HEALTH_TIMEOUT  недопустимое значение ：$health_timeout" "задайте 1  до  3600 секунд между"
     exit 1
   fi
   health_timeout="$(health_wait_seconds "$health_timeout" "$name")"
@@ -621,31 +621,31 @@ if [[ "$original_running" == "true" &&
     health_elapsed=$((SECONDS - health_started))
     case "$health_status" in
       healthy)
-        log_line "[完成] 容器健康检查：$name · ${health_elapsed}秒"
+        log_line "[готово] healthcheck контейнера：$name · ${health_elapsed}с"
         break
         ;;
       unhealthy | exited | dead)
-        error_user "容器 ${name} 健康检查没有通过（${health_status}）" "执行 docker logs ${name} 查看应用日志"
+        error_user "контейнер ${name} healthcheck не прошёл（${health_status}）" "выполнение docker logs ${name} смотрите журнал приложения"
         exit 1
         ;;
     esac
     if [[ "$health_status" != "$health_last_status" ]] || ((health_elapsed >= health_next_report)); then
-      log_line "[进度] 容器健康检查：$name · ${health_status:-未知} · ${health_elapsed}/${health_timeout}秒"
+      log_line "[прогресс] healthcheck контейнера：$name · ${health_status:-неизвестно} · ${health_elapsed}/${health_timeout}с"
       health_last_status="$health_status"
       health_next_report=$((health_elapsed + 5))
     fi
-    progress_note "${name} 健康检查 · ${health_status:-starting} · ${health_elapsed}/${health_timeout} 秒"
+    progress_note "${name} healthcheck · ${health_status:-starting} · ${health_elapsed}/${health_timeout} с"
     sleep 1
   done
   if [[ "${health_status:-}" != "healthy" ]]; then
-    error_user "容器 ${name} 健康检查超时（${health_timeout} 秒）" \
-      "执行 docker logs ${name} 查看应用日志；启动较慢的服务可以调大 RESTORE_HEALTH_TIMEOUT"
+    error_user "контейнер ${name} таймаут healthcheck（${health_timeout} с）" \
+      "выполнение docker logs ${name} смотрите журнал приложения；Для медленного старта службы увеличьте таймаут RESTORE_HEALTH_TIMEOUT"
     exit 1
   fi
 elif [[ "$original_running" == "true" ]]; then
   startup_grace="${RESTORE_STARTUP_GRACE:-3}"
   if ! [[ "$startup_grace" =~ ^[1-9][0-9]*$ ]] || ((startup_grace > 300)); then
-    error_user "RESTORE_STARTUP_GRACE 的值无效：$startup_grace" "请设置为 1 到 300 之间的秒数"
+    error_user "RESTORE_STARTUP_GRACE  недопустимое значение ：$startup_grace" "задайте 1  до  300 секунд между"
     exit 1
   fi
   startup_deadline=$((SECONDS + startup_grace))
@@ -656,42 +656,42 @@ elif [[ "$original_running" == "true" ]]; then
     case "$startup_status" in
       running) ;;
       *)
-        error_user "容器 ${name} 启动后立即退出（${startup_status:-missing}）" "执行 docker logs ${name} 查看应用日志"
+        error_user "контейнер ${name} сразу завершается после запуска（${startup_status:-missing}）" "выполнение docker logs ${name} смотрите журнал приложения"
         exit 1
         ;;
     esac
     startup_elapsed=$((SECONDS - startup_started))
     if ((startup_elapsed >= startup_next_report)); then
-      log_line "[进度] 容器启动验证：$name · running · ${startup_elapsed}/${startup_grace}秒"
+      log_line "[прогресс] проверка запуска контейнера：$name · running · ${startup_elapsed}/${startup_grace}с"
       startup_next_report=$((startup_elapsed + 5))
     fi
     ((SECONDS >= startup_deadline)) && break
     sleep 1
   done
-  log_line "[完成] 容器启动验证：$name · $((SECONDS - startup_started))秒"
+  log_line "[готово] проверка запуска контейнера：$name · $((SECONDS - startup_started))с"
 fi
 
 snapshot_original="$(jq -r '.[0].DockerMigrate.original_image // empty' "$META")"
 if [[ -n "$snapshot_original" ]]; then
-  warn_user "${name} 使用快照镜像保留了容器内的改动，以后升级请用原镜像 ${snapshot_original} 重建"
+  warn_user "${name} Снимок образа сохранил изменения внутри контейнера，При обновлении используйте исходный образ ${snapshot_original} пересоздание"
 fi
 
 if [[ "$original_paused" == "true" ]]; then
   dm_quiet docker pause "$name" || {
-    error_user "无法把容器 ${name} 恢复为暂停状态"
+    error_user "нельзя поместить контейнер ${name} восстановить в состояние паузы"
     exit 1
   }
 fi
 
 if ((replacement_active == 1)); then
   if ((transaction_mode == 1)); then
-    # 由全局事务在全部项目、数据和健康检查通过后统一删除回滚容器。
+    # Глобальной транзакцией по всему проекту、После успеха данных и healthcheck единообразно удалить контейнеры отката。
     replacement_active=0
-    log_line "替换已验证，回滚容器 ${replacement_backup_name} 保留到事务提交"
+    log_line "замена проверена，откат контейнера ${replacement_backup_name} сохранять до фиксации транзакции"
   elif dm_quiet docker rm -f "$replacement_backup_name"; then
     replacement_active=0
-    log_line "替换已验证，已删除回滚容器 ${replacement_backup_name}"
+    log_line "замена проверена，контейнер отката удалён ${replacement_backup_name}"
   else
-    warn_user "新容器已运行，但回滚容器 ${replacement_backup_name} 没能删除，可以手动执行 docker rm -f ${replacement_backup_name}"
+    warn_user "новый контейнер запущен，но контейнер отката ${replacement_backup_name} не удалось удалить，можно выполнить вручную docker rm -f ${replacement_backup_name}"
   fi
 fi

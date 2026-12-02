@@ -1,4 +1,4 @@
-# 源端 HTTP 下载服务与对外地址探测。
+# исходная сторона HTTP Служба загрузки и проверка внешнего адреса。
 
 http_log_event() {
   local message="$1"
@@ -8,13 +8,13 @@ http_log_event() {
 
 print_http_diagnostics() {
   local log_file="${1:-}"
-  printf 'HTTP 服务诊断（最后 20 行）：\n' >&2
+  printf 'HTTP диагностика сервиса（в конце / последний 20 стр.）：\n' >&2
   if [[ -n "$log_file" && -s "$log_file" ]]; then
     tail -n 20 "$log_file" >&2 || true
   else
-    printf 'HTTP 服务未提供额外日志。\n' >&2
+    printf 'HTTP Сервис не предоставляет дополнительных логов。\n' >&2
   fi
-  [[ -z "$log_file" ]] || printf '完整日志：%s\n' "$log_file" >&2
+  [[ -z "$log_file" ]] || printf 'полный журнал：%s\n' "$log_file" >&2
 }
 
 print_http_diagnostics_once() {
@@ -87,7 +87,7 @@ get_public_ipv6() {
   return 1
 }
 
-# URL 中的 IPv6 地址必须加方括号，否则端口会被当成地址的一部分。
+# URL  в  IPv6 Адрес должен быть в квадратных скобках，Иначе порт попадёт в часть адреса。
 url_host() {
   local host="$1"
   if [[ "$host" == *:* && "$host" != \[* ]]; then
@@ -109,12 +109,12 @@ pick_advertise_url() {
       host="$via_route"
     fi
     [[ -z "$host" ]] && host="$(get_public_ip_external || true)"
-    # 纯 IPv6 服务器没有可用的 IPv4 地址。
+    # чистый IPv6 На сервере нет доступного IPv4 адрес。
     [[ -z "$host" ]] && host="$(get_public_ipv6 || true)"
     [[ -z "$host" ]] && host="$(ip -4 -o addr show 2>/dev/null | awk '!/ lo| docker| veth| br-| kube/ {print $4}' | cut -d/ -f1 | head -n1 || true)"
     if [[ -z "$host" ]]; then
       host="127.0.0.1"
-      YEL "[WARN] 无法探测本机对外地址，链接暂用 127.0.0.1，新服务器无法访问；请用 ADVERTISE_HOST=公网IP或域名 重新运行。" >&2
+      YEL "[WARN] Не удалось определить внешний адрес этой машины，ссылка временная 127.0.0.1，Новый сервер недоступен；используйте ADVERTISE_HOST=публичная сетьIPили доменное имя запустить снова。" >&2
     fi
   fi
   echo "http://$(url_host "$host"):${port}"

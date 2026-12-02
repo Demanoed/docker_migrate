@@ -6,11 +6,11 @@ transaction_restore_container_state() {
   local name="$1" state="$2"
   case "$state" in
     running | restarting)
-      run_with_activity "启动目标端旧容器：$name" dm_quiet docker start "$name" || return 1
+      run_with_activity "Запустить старые контейнеры на целевой стороне：$name" dm_quiet docker start "$name" || return 1
       [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)" == "true" ]]
       ;;
     paused)
-      run_with_activity "启动目标端旧容器：$name" dm_quiet docker start "$name" || return 1
+      run_with_activity "Запустить старые контейнеры на целевой стороне：$name" dm_quiet docker start "$name" || return 1
       dm_quiet docker pause "$name"
       ;;
   esac
@@ -31,18 +31,18 @@ transaction_quiesce_containers() {
   done
   ((${#stop_names[@]} > 0)) || return 0
 
-  run_with_activity "批量停止目标端容器（${#stop_names[@]} 个）" \
+  run_with_activity "Массовая остановка контейнеров на целевой стороне（${#stop_names[@]}  ）" \
     dm_quiet docker stop "${stop_names[@]}" || stop_rc=$?
   for name in "${stop_names[@]}"; do
     if ! running="$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" ||
       [[ "$running" != "false" ]]; then
-      warn " · 目标端容器未能停止或状态不可确认：$name"
+      warn " · Контейнер на целевой стороне не остановился или состояние неясно：$name"
       verify_rc=1
     fi
   done
   ((verify_rc == 0)) || return 1
   if ((stop_rc != 0)); then
-    warn " · docker stop 返回异常，但已确认所有目标端容器停止。"
+    warn " · docker stop вернулась ошибка，Но подтверждена остановка всех целевых контейнеров。"
   fi
   return 0
 }
