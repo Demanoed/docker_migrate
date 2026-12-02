@@ -52,7 +52,7 @@ explain_error() {
       printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
+      printf 'недостаточно прав\tперезапустите свежим скриптом (bind читается через Docker); если снова ошибка — войдите как root: curl … -o /tmp/dm.sh && bash /tmp/dm.sh\n'
       ;;
     *)
       shopt -u nocasematch

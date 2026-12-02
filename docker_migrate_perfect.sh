@@ -439,7 +439,7 @@ explain_error() {
       printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
+      printf 'недостаточно прав\tперезапустите свежим скриптом (bind читается через Docker); если снова ошибка — войдите как root: curl … -o /tmp/dm.sh && bash /tmp/dm.sh\n'
       ;;
     *)
       shopt -u nocasematch
@@ -3133,12 +3133,30 @@ archive_volume_to_gzip() {
 archive_bind_to_gzip() {
   local source="$1" output="$2" count_file="${3:-/dev/null}" rc=0
   rm -f -- "$output"
+  [[ -e "$source" ]] || {
+    log_line "bind-путь не существует：$source"
+    return 1
+  }
+
+  # Как у volume: tar внутри alpine от имени root Docker, иначе host-tar
+  # не читает каталоги вроде /…/letsencrypt (права 0700 у root).
+  if docker run --rm \
+    -v "${source}:/from:ro" \
+    alpine:3.20 \
+    tar -C /from -cf - . 2>>"${DM_LOG_FILE:-/dev/null}" |
+    progress_meter "$count_file" | gzip_compress_stream >"$output"; then
+    return 0
+  fi
+  rc=$?
+  rm -f -- "$output"
+
+  # Fallback: если Docker не смог смонтировать — пробуем host tar (нужны права ОС).
+  log_line "Docker-упаковка bind не удалась (код ${rc}), пробуем tar от текущего пользователя：$source"
   if tar -C / -cf - "${source#/}" 2>>"${DM_LOG_FILE:-/dev/null}" |
     progress_meter "$count_file" | gzip_compress_stream >"$output"; then
     return 0
-  else
-    rc=$?
   fi
+  rc=$?
   rm -f -- "$output"
   return "$rc"
 }
@@ -4026,7 +4044,7 @@ explain_error() {
       printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
+      printf 'недостаточно прав\tперезапустите свежим скриптом (bind читается через Docker); если снова ошибка — войдите как root: curl … -o /tmp/dm.sh && bash /tmp/dm.sh\n'
       ;;
     *)
       shopt -u nocasematch
@@ -5739,7 +5757,7 @@ explain_error() {
       printf 'контейнер сразу завершился после запуска\tсмотрите docker logs <имя>\n'
       ;;
     *"operation not permitted"* | *"permission denied"*)
-      printf 'недостаточно прав\tзапустите скрипт от root или через sudo\n'
+      printf 'недостаточно прав\tперезапустите свежим скриптом (bind читается через Docker); если снова ошибка — войдите как root: curl … -o /tmp/dm.sh && bash /tmp/dm.sh\n'
       ;;
     *)
       shopt -u nocasematch
