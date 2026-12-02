@@ -4130,11 +4130,30 @@ dm_export_resolve_out_path() {
   printf '%s\n' "$out"
 }
 
+# Внутренний пайплайн упаковки (для run_with_progress).
+# args: archive_dir count_file out pass_file_or_empty member...
+dm_export_run_pack() {
+  local archive_dir="$1" count_file="$2" out="$3" pass_file="$4"
+  shift 4
+  if [[ -n "$pass_file" ]]; then
+    tar -C "$archive_dir" -cf - "$@" |
+      progress_meter "$count_file" |
+      gzip -c |
+      openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+        -pass "file:${pass_file}" -out "$out"
+  else
+    tar -C "$archive_dir" -cf - "$@" |
+      progress_meter "$count_file" |
+      gzip -c >"$out"
+  fi
+}
+
 # archive dest [password] — password непустой → AES-256-CBC+PBKDF2 (openssl).
+# Путь к готовому файлу печатает в stdout; прогресс — в stderr (как backup).
 dm_export_package_to_dir() {
   local archive="$1" dest="$2" password="${3:-}" meta plan out
   local -a members=()
-  local pass_file=""
+  local pass_file="" archive_dir total=0 m sz count_file
   archive="$(dm_resolve_existing_path "$archive")" || return 1
   dm_is_package_enc_name "$archive" || return 1
   meta="$(dm_meta_path_for_archive "$archive")" || return 1
@@ -4151,28 +4170,40 @@ dm_export_package_to_dir() {
   members+=("$(basename "$archive")")
   members+=("$(basename "$meta")")
   [[ -z "$plan" ]] || members+=("$(basename "$plan")")
+  archive_dir="$(dirname "$archive")"
+  for m in "${members[@]}"; do
+    sz="$(progress_file_size "${archive_dir}/${m}")"
+    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+    total=$((total + sz))
+  done
 
+  count_file="${out}.count.$$"
+  : >"$count_file"
+  pass_file=""
   if [[ -n "$password" ]]; then
-    command -v openssl >/dev/null 2>&1 || return 127
-    pass_file="$(mktemp "${TMPDIR:-/tmp}/dm_export_pass.XXXXXX")" || return 1
+    command -v openssl >/dev/null 2>&1 || {
+      rm -f -- "$count_file"
+      return 127
+    }
+    pass_file="$(mktemp "${TMPDIR:-/tmp}/dm_export_pass.XXXXXX")" || {
+      rm -f -- "$count_file"
+      return 1
+    }
     umask 077
     if ! printf '%s' "$password" >"$pass_file"; then
-      rm -f -- "$pass_file"
-      return 1
-    fi
-    if ! tar -C "$(dirname "$archive")" -czf - "${members[@]}" |
-      openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-        -pass "file:${pass_file}" -out "$out"; then
-      rm -f -- "$out" "$pass_file"
-      return 1
-    fi
-    rm -f -- "$pass_file"
-  else
-    if ! tar -C "$(dirname "$archive")" -czf "$out" "${members[@]}"; then
-      rm -f "$out"
+      rm -f -- "$out" "$pass_file" "$count_file"
       return 1
     fi
   fi
+
+  printf 'Упаковка %s → %s\n' "$(human "$total")" "$out" >&2
+  if ! DM_PROGRESS_HINT="идёт упаковка экспорта，для больших .enc может заняться несколько минут" \
+    run_with_progress "упаковка экспорта" "count:${count_file}" "$total" \
+    dm_export_run_pack "$archive_dir" "$count_file" "$out" "$pass_file" "${members[@]}"; then
+    rm -f -- "$out" "$pass_file" "$count_file"
+    return 1
+  fi
+  rm -f -- "$pass_file" "$count_file"
   chmod 600 "$out" 2>/dev/null || true
   printf '%s\n' "$out"
 }
@@ -4342,12 +4373,15 @@ package_export_main() {
     exit 1
   }
 
+  printf '\n'
+  # Не глотать stderr — там прогресс-бар; stdout только путь к файлу.
   if ! out="$(dm_export_package_to_dir "$enc" "$dest" "$password")"; then
     error_user "Не удалось создать архив пакета" "Проверьте путь «${dest}», место на диске и openssl"
     exit 1
   fi
   password=""
   password2=""
+  printf '\n'
   OK "Зашифрованный архив для переноса создан:"
   printf '  %s\n' "$out"
   printf 'Размер: %s\n' "$(human "$(progress_file_size "$out")")"
