@@ -162,7 +162,7 @@ show_help() {
   bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
   bash docker_migrate_perfect.sh --restore-offline[=PATH] [--verbose]
-  bash docker_migrate_perfect.sh --export-package [путь_к_.enc|.meta] [каталог]
+  bash docker_migrate_perfect.sh --export-package [путь_к_.enc|.meta] [путь_архива]
   bash docker_migrate_perfect.sh --cleanup
   bash docker_migrate_perfect.sh --diagnose
 
@@ -172,7 +172,8 @@ show_help() {
   --serve-stop              остановить сервер раздачи
   --restore[=URL]           восстановление через сеть по ссылке
   --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
-  --export-package          упаковать .enc + .meta + .plan в один .tar.gz
+  --export-package          упаковать .enc+.meta+.plan в .tar.gz.aes с паролем
+                            (пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
   --cleanup                 удалить артефакты скрипта и его журналы
   --diagnose                собрать диагностику для issue (секреты маскируются)
   --check=URL               только префлайт, без скачивания и изменений

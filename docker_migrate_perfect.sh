@@ -631,7 +631,7 @@ show_help() {
   bash docker_migrate_perfect.sh --serve-stop
   bash docker_migrate_perfect.sh --restore[=URL] [--verbose]
   bash docker_migrate_perfect.sh --restore-offline[=PATH] [--verbose]
-  bash docker_migrate_perfect.sh --export-package [путь_к_.enc|.meta] [каталог]
+  bash docker_migrate_perfect.sh --export-package [путь_к_.enc|.meta] [путь_архива]
   bash docker_migrate_perfect.sh --cleanup
   bash docker_migrate_perfect.sh --diagnose
 
@@ -641,7 +641,8 @@ show_help() {
   --serve-stop              остановить сервер раздачи
   --restore[=URL]           восстановление через сеть по ссылке
   --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
-  --export-package          упаковать .enc + .meta + .plan в один .tar.gz
+  --export-package          упаковать .enc+.meta+.plan в .tar.gz.aes с паролем
+                            (пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
   --cleanup                 удалить артефакты скрипта и его журналы
   --diagnose                собрать диагностику для issue (секреты маскируются)
   --check=URL               только префлайт, без скачивания и изменений
@@ -3830,40 +3831,119 @@ dm_pick_from_list() {
   printf '%s\n' "${items[$((pick - 1))]}"
 }
 
+dm_read_tty() {
+  local prompt="$1" silent="${2:-0}" value="" tty="/dev/tty"
+  [[ -r "$tty" ]] || tty="/dev/stdin"
+  if [[ "$silent" == "1" ]]; then
+    read -rsp "$prompt" value <"$tty" || true
+    printf '\n' >"$tty" 2>/dev/null || printf '\n'
+  else
+    read -rp "$prompt" value <"$tty" || true
+  fi
+  printf '%s' "$value"
+}
+
+dm_export_resolve_out_path() {
+  local dest="$1" stamp passworded="${2:-1}" out dir
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  if [[ -z "$dest" ]]; then
+    return 1
+  fi
+  # Каталог (существует или путь оканчивается на /) → имя файла внутри.
+  if [[ -d "$dest" || "$dest" == */ ]]; then
+    mkdir -p "$dest" || return 1
+    dest="$(dm_path_abs "$dest")" || return 1
+    if [[ "$passworded" == "1" ]]; then
+      out="${dest}/docker_migrate_export_${stamp}.tar.gz.aes"
+    else
+      out="${dest}/docker_migrate_export_${stamp}.tar.gz"
+    fi
+  else
+    dir="$(dirname "$dest")"
+    mkdir -p "$dir" || return 1
+    if [[ "$dest" != /* ]]; then
+      dest="$(pwd -P)/$dest"
+    fi
+    out="$dest"
+    # Если указали каталог-имя без слэша, но после mkdir это каталог — кладём файл внутрь.
+    if [[ -d "$out" ]]; then
+      if [[ "$passworded" == "1" ]]; then
+        out="${out}/docker_migrate_export_${stamp}.tar.gz.aes"
+      else
+        out="${out}/docker_migrate_export_${stamp}.tar.gz"
+      fi
+    elif [[ "$passworded" == "1" ]]; then
+      case "$out" in
+        *.tar.gz.aes | *.aes | *.AES) ;;
+        *.tar.gz) out="${out}.aes" ;;
+        *) out="${out}.tar.gz.aes" ;;
+      esac
+    fi
+  fi
+  if [[ -e "$out" ]]; then
+    if [[ "$passworded" == "1" ]]; then
+      out="$(dirname "$out")/docker_migrate_export_${stamp}_$$.tar.gz.aes"
+    else
+      out="$(dirname "$out")/docker_migrate_export_${stamp}_$$.tar.gz"
+    fi
+  fi
+  printf '%s\n' "$out"
+}
+
+# archive dest [password] — password непустой → AES-256-CBC+PBKDF2 (openssl).
 dm_export_package_to_dir() {
-  local archive="$1" dest_dir="$2" meta plan out stamp
+  local archive="$1" dest="$2" password="${3:-}" meta plan out
   local -a members=()
+  local pass_file=""
   archive="$(dm_resolve_existing_path "$archive")" || return 1
   dm_is_package_enc_name "$archive" || return 1
   meta="$(dm_meta_path_for_archive "$archive")" || return 1
   [[ -f "$meta" ]] || return 1
   plan="$(dm_plan_path_for_archive "$archive" 2>/dev/null || true)"
   [[ -n "$plan" && -f "$plan" ]] || plan=""
-  mkdir -p "$dest_dir" || return 1
-  dest_dir="$(dm_path_abs "$dest_dir")" || return 1
-  stamp="$(date +%Y%m%d-%H%M%S)"
-  out="${dest_dir}/docker_migrate_export_${stamp}.tar.gz"
-  [[ ! -e "$out" ]] || out="${dest_dir}/docker_migrate_export_${stamp}_$$.tar.gz"
+
+  if [[ -n "$password" ]]; then
+    out="$(dm_export_resolve_out_path "$dest" 1)" || return 1
+  else
+    out="$(dm_export_resolve_out_path "$dest" 0)" || return 1
+  fi
 
   members+=("$(basename "$archive")")
   members+=("$(basename "$meta")")
   [[ -z "$plan" ]] || members+=("$(basename "$plan")")
 
-  if ! tar -C "$(dirname "$archive")" -czf "$out" "${members[@]}"; then
-    rm -f "$out"
-    return 1
+  if [[ -n "$password" ]]; then
+    command -v openssl >/dev/null 2>&1 || return 127
+    pass_file="$(mktemp "${TMPDIR:-/tmp}/dm_export_pass.XXXXXX")" || return 1
+    umask 077
+    if ! printf '%s' "$password" >"$pass_file"; then
+      rm -f -- "$pass_file"
+      return 1
+    fi
+    if ! tar -C "$(dirname "$archive")" -czf - "${members[@]}" |
+      openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+        -pass "file:${pass_file}" -out "$out"; then
+      rm -f -- "$out" "$pass_file"
+      return 1
+    fi
+    rm -f -- "$pass_file"
+  else
+    if ! tar -C "$(dirname "$archive")" -czf "$out" "${members[@]}"; then
+      rm -f "$out"
+      return 1
+    fi
   fi
   chmod 600 "$out" 2>/dev/null || true
   printf '%s\n' "$out"
 }
 
 package_export_main() {
-  local input="${1:-}" dest="${2:-}" enc meta plan out dest_dir
+  local input="${1:-}" dest="${2:-}" enc meta plan out
+  local password="" password2="" default_dest="" line
   local -a pkg_list=() dir_list=()
-  local line
   show_banner
-  printf 'Упаковка файлов пакета (.enc + .meta + .plan) в один архив для переноса.\n'
-  printf 'Внимание: архив содержит ключи расшифровки — храните его как секрет.\n\n'
+  printf 'Упаковка файлов пакета (.enc + .meta + .plan) в один архив с паролем.\n'
+  printf 'Внимание: архив содержит ключи расшифровки — храните пароль отдельно.\n\n'
 
   if [[ -z "$input" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -3880,10 +3960,10 @@ package_export_main() {
       meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
       if [[ -n "$meta" && -f "$meta" ]]; then
         printf 'Последний пакет: %s\n' "$meta"
-        read -rp "Путь к .enc/.meta [Enter = последний]: " input </dev/tty || true
+        input="$(dm_read_tty "Путь к .enc/.meta [Enter = последний]: ")"
         input="${input:-$meta}"
       else
-        read -rp "Путь к .enc или .meta: " input </dev/tty || true
+        input="$(dm_read_tty "Путь к .enc или .meta: ")"
       fi
     fi
   fi
@@ -3908,42 +3988,73 @@ package_export_main() {
     printf '  · план: отсутствует (необязателен)\n'
   fi
 
-  if [[ -z "$dest" ]]; then
-    printf '\nКаталоги, созданные этим скриптом (куда сохранить архив):\n'
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      [[ -n "$line" ]] || continue
-      if [[ -d "$line" ]] || mkdir -p "$line" 2>/dev/null; then
-        [[ -w "$line" ]] || continue
-        dir_list+=("$line")
-      fi
-    done < <(dm_owned_directories)
-    if ((${#dir_list[@]} == 0)); then
-      error_user "Нет доступных каталогов скрипта для записи"
-      exit 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    if [[ -d "$line" ]] || mkdir -p "$line" 2>/dev/null; then
+      [[ -w "$line" ]] || continue
+      dir_list+=("$line")
     fi
-    if ! dest="$(dm_pick_from_list "Номер каталога [Enter=1]: " "${dir_list[@]}")"; then
-      error_user "Каталог не выбран"
-      exit 1
+  done < <(dm_owned_directories)
+  if ((${#dir_list[@]} > 0)); then
+    default_dest="${dir_list[0]}"
+    printf '\nКаталоги скрипта (можно указать любой из них или свой путь):\n'
+    local i
+    for i in "${!dir_list[@]}"; do
+      printf '  %d) %s\n' "$((i + 1))" "${dir_list[$i]}"
+    done
+  fi
+
+  if [[ -z "$dest" ]]; then
+    dest="$(dm_read_tty "Куда сохранить итоговый архив (файл или каталог)${default_dest:+ [Enter=${default_dest}]}: ")"
+    dest="${dest:-$default_dest}"
+    # Если ввели номер из списка подсказок — подставить путь.
+    if [[ "$dest" =~ ^[0-9]+$ ]] && ((dest >= 1 && dest <= ${#dir_list[@]})); then
+      dest="${dir_list[$((dest - 1))]}"
     fi
   fi
-  dest_dir="$dest"
-  mkdir -p "$dest_dir" || {
-    error_user "Не удалось создать каталог: $dest_dir"
+  [[ -n "$dest" ]] || {
+    error_user "Путь для итогового архива не указан"
     exit 1
   }
 
-  if ! out="$(dm_export_package_to_dir "$enc" "$dest_dir")"; then
-    error_user "Не удалось создать архив пакета" "Проверьте место на диске и права на ${dest_dir}"
+  if [[ -n "${DOCKER_MIGRATE_EXPORT_PASSWORD:-}" ]]; then
+    password="$DOCKER_MIGRATE_EXPORT_PASSWORD"
+  else
+    password="$(dm_read_tty "Пароль для архива: " 1)"
+    printf '\n'
+    [[ -n "$password" ]] || {
+      error_user "Пароль не может быть пустым"
+      exit 1
+    }
+    password2="$(dm_read_tty "Повтор пароля: " 1)"
+    printf '\n'
+    [[ "$password" == "$password2" ]] || {
+      error_user "Пароли не совпадают"
+      exit 1
+    }
+  fi
+  [[ -n "$password" ]] || {
+    error_user "Пароль не может быть пустым"
+    exit 1
+  }
+
+  if ! out="$(dm_export_package_to_dir "$enc" "$dest" "$password")"; then
+    error_user "Не удалось создать архив пакета" "Проверьте путь «${dest}», место на диске и openssl"
     exit 1
   fi
-  OK "Архив для переноса создан:"
+  password=""
+  password2=""
+  OK "Зашифрованный архив для переноса создан:"
   printf '  %s\n' "$out"
   printf 'Размер: %s\n' "$(human "$(progress_file_size "$out")")"
   if [[ -n "$plan" && -f "$plan" ]]; then
-    printf 'Состав: .enc + .meta + .plan\n'
+    printf 'Состав: .enc + .meta + .plan (AES-256-CBC, PBKDF2)\n'
   else
-    printf 'Состав: .enc + .meta\n'
+    printf 'Состав: .enc + .meta (AES-256-CBC, PBKDF2)\n'
   fi
+  printf '\nРасшифровка на другой машине:\n'
+  printf '  openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in %s -out docker_migrate_export.tar.gz\n' "$(basename "$out")"
+  printf '  tar -tzf docker_migrate_export.tar.gz\n'
   exit 0
 }
 
@@ -4011,6 +4122,8 @@ dm_collect_cleanup_targets() {
       "$dir"/docker_migrate_*.meta \
       "$dir"/docker_migrate_*.plan \
       "$dir"/docker_migrate_export_*.tar.gz \
+      "$dir"/docker_migrate_export_*.tar.gz.aes \
+      "$dir"/docker_migrate_export_*.aes \
       "$dir"/http_server_*.log \
       "$dir"/nc_http_response.http \
       "$dir"/docker_migrate_diagnose-*.txt; do

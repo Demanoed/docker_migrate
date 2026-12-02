@@ -1541,7 +1541,7 @@ test_package_meta_round_trip() {
 }
 
 test_package_export_and_cleanup_logs() {
-  local tmp bundle logs state archive meta plan out fragment targets
+  local tmp bundle logs state archive meta plan out fragment targets pass_file listing
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   bundle="${tmp}/bundle"
@@ -1561,12 +1561,16 @@ test_package_export_and_cleanup_logs() {
   printf 'warn' >"${logs}/backup-20260101-120000-1.warnings"
   printf 'diag' >"${tmp}/docker_migrate_diagnose-20260101.txt"
 
-  out="$(DOCKER_MIGRATE_STATE_DIR="$state" dm_export_package_to_dir "$archive" "$bundle")"
+  out="$(DOCKER_MIGRATE_STATE_DIR="$state" dm_export_package_to_dir "$archive" "${bundle}/out.aes" "test-export-pass")"
   [[ -f "$out" ]]
-  [[ "$(basename "$out")" == docker_migrate_export_*.tar.gz ]]
-  tar -tzf "$out" | grep -Fq "$(basename "$archive")"
-  tar -tzf "$out" | grep -Fq "$(basename "$meta")"
-  tar -tzf "$out" | grep -Fq "$(basename "$plan")"
+  [[ "$(basename "$out")" == *.aes ]]
+  pass_file="$(mktemp)"
+  printf '%s' 'test-export-pass' >"$pass_file"
+  listing="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:${pass_file}" -in "$out" | tar -tzf -)"
+  rm -f "$pass_file"
+  grep -Fq "$(basename "$archive")" <<<"$listing"
+  grep -Fq "$(basename "$meta")" <<<"$listing"
+  grep -Fq "$(basename "$plan")" <<<"$listing"
 
   targets="$(
     DOCKER_MIGRATE_STATE_DIR="$state" \
