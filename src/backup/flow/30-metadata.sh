@@ -136,6 +136,16 @@ if ((${#COMPOSE_GROUP[@]})); then
     cfgs="${COMPOSE_CFGS[$key]:-}"
     declare -a CFG_SOURCE_ARGS=()
 
+    # Labels Docker часто хранят путь панели (1Panel: /data/compose/…), а файлы уже в другом каталоге.
+    resolved_line=""
+    if ! resolved_line="$(compose_resolve_project_files "$proj" "$wdir" "$cfgs")"; then
+      BACKUP_FAILURES+=("Compose отсутствует файл конфигурации：${cfgs:-$wdir}")
+      continue
+    fi
+    wdir="${resolved_line%%$'\t'*}"
+    cfgs="${resolved_line#*$'\t'}"
+    COMPOSE_CFGS["$key"]="$cfgs"
+
     if [[ -n "$cfgs" ]]; then
       mapfile -t CFG_ARR < <(compose_config_files_split "$cfgs")
       for cfg in "${CFG_ARR[@]}"; do

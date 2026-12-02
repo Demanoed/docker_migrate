@@ -1492,6 +1492,26 @@ test_compose_config_files_split() {
   [[ -z "$(compose_config_files_split "")" ]]
 }
 
+test_compose_resolve_stale_label_paths() {
+  local tmp line wdir cfgs
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  mkdir -p "${tmp}/n8n" "${tmp}/missing/panel"
+  printf 'services:\n  app:\n    image: alpine\n' >"${tmp}/n8n/docker-compose.yml"
+  # Labels point to a vanished 1Panel-style path; override points to the real dir.
+  line="$(
+    DOCKER_MIGRATE_COMPOSE_PATHS="n8n:${tmp}/n8n" \
+      compose_resolve_project_files n8n "${tmp}/missing/panel" \
+      "${tmp}/missing/panel/docker-compose.yml"
+  )"
+  wdir="${line%%$'\t'*}"
+  cfgs="${line#*$'\t'}"
+  [[ "$wdir" == "$(cd "${tmp}/n8n" && pwd -P)" ]]
+  [[ "$cfgs" == *"docker-compose.yml"* ]]
+  compose_cfgs_all_exist "$wdir" "$cfgs"
+  ! compose_cfgs_all_exist "${tmp}/missing/panel" "${tmp}/missing/panel/docker-compose.yml"
+}
+
 test_health_wait_covers_the_first_check() {
   docker() {
     # 一个每 60 秒检查一次、超时 10 秒的容器（Vaultwarden 镜像的设置），一个没有健康检查。
@@ -1560,6 +1580,7 @@ run_test "pre-flight without a terminal stops or auto-resolves safely" test_pref
 run_test "restore follows the pre-flight decisions" test_restore_follows_decisions
 run_test "unreachable old server is explained before downloading" test_probe_source_explains_unreachable_server
 run_test "Compose config file labels split on commas" test_compose_config_files_split
+run_test "stale Compose label paths can be overridden" test_compose_resolve_stale_label_paths
 run_test "health-check wait covers the first check of slow images" test_health_wait_covers_the_first_check
 
 printf '\nTests: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

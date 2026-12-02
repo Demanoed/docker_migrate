@@ -186,6 +186,10 @@ show_help() {
   STOP_SHARED_MOUNTS=1      в неинтерактиве разрешить кратко останавливать контейнеры с общим mount
   DOCKER_MIGRATE_LOG_DIR    каталог журналов (по умолчанию ~/docker_migrate_logs)
   DOCKER_MIGRATE_KEEP_LOG=1 сохранять журнал даже при успехе
+  DOCKER_MIGRATE_COMPOSE_PATHS
+                            если compose-файлы не там, куда указывают метки Docker
+                            (часто после 1Panel): project:/path,project2:/other
+                            пример: DOCKER_MIGRATE_COMPOSE_PATHS=n8n:/n8n
   RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
   RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 
