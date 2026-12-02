@@ -116,10 +116,16 @@ done
 #####################################
 DEFAULT_PORT="${PORT:-8080}"
 PORT="$(pick_free_port "$DEFAULT_PORT")"
-WORKDIR="$(pwd)"
+WORKDIR="${DOCKER_MIGRATE_WORKDIR:-$(pwd)}"
+# Root в чужом /home/... часто упирается в user quota / root_squash при записи .meta рядом с .enc.
+if [[ -z "${DOCKER_MIGRATE_WORKDIR:-}" && "${EUID:-$(id -u)}" -eq 0 && "$WORKDIR" == /home/* ]]; then
+  WORKDIR="/root/docker_migrate_work"
+  mkdir -p "$WORKDIR"
+  warn_user "Запуск от root из домашнего каталога пользователя — рабочий каталог: ${WORKDIR} (или задайте DOCKER_MIGRATE_WORKDIR)"
+fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RID="$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 10)"
-BUNDLE_ROOT="${WORKDIR}/bundle"
+BUNDLE_ROOT="${DOCKER_MIGRATE_BUNDLE_ROOT:-${WORKDIR}/bundle}"
 BUNDLE="${BUNDLE_ROOT}/${RID}"
 mkdir -p "${BUNDLE}"/{runs,volumes,binds,compose,meta,networks}
 detail "рабочий каталог пакета миграции：${BUNDLE}"

@@ -190,6 +190,8 @@ show_help() {
                             если compose-файлы не там, куда указывают метки Docker
                             (часто после 1Panel): project:/path,project2:/other
                             пример: DOCKER_MIGRATE_COMPOSE_PATHS=n8n:/n8n
+  DOCKER_MIGRATE_WORKDIR    каталог работы (по умолчанию pwd; для root не /home/...)
+  DOCKER_MIGRATE_BUNDLE_ROOT каталог для bundle/.enc (по умолчанию $WORKDIR/bundle)
   RESTORE_AUTO_RESOLVE=1    автовыбор рекомендованных решений префлайта
   RESTORE_SKIP_PREFLIGHT=1  пропустить префлайт
 

@@ -63,32 +63,63 @@ dm_plan_path_for_archive() {
   printf '%s.plan\n' "${archive%.tar.gz.enc}"
 }
 
-# Атомарная запись секретных данных: tmp рядом с целью → fsync/rename → chmod 600.
+# Атомарная запись секретных данных: tmp рядом с целью → rename → chmod 600.
 dm_write_secret_file() {
   local target="$1" content="$2" dir tmp
   dir="$(dirname "$target")"
-  mkdir -p "$dir" || return 1
-  chmod 700 "$dir" 2>/dev/null || true
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    log_line "dm_write_secret_file: нельзя создать каталог $dir"
+    return 1
+  fi
+  chmod u+rwx "$dir" 2>/dev/null || true
   tmp="${target}.tmp.$$"
   umask 077
-  printf '%s' "$content" >"$tmp" || {
+  if ! printf '%s' "$content" >"$tmp" 2>/dev/null; then
+    log_line "dm_write_secret_file: нельзя записать $tmp (квота/права/диск?)"
     rm -f "$tmp"
     return 1
-  }
+  fi
   chmod 600 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$target" || {
+  if ! mv -f "$tmp" "$target" 2>/dev/null; then
+    log_line "dm_write_secret_file: нельзя переместить $tmp → $target"
     rm -f "$tmp"
     return 1
-  }
+  fi
   chmod 600 "$target" 2>/dev/null || true
+  return 0
+}
+
+dm_package_meta_content() {
+  local archive_path="$1" plan_name="$2" fragment="$3"
+  cat <<EOF
+# docker-migrate package meta v1 — содержит ключи расшифровки; права должны быть 0600
+version=1
+created_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+archive=$(basename "$archive_path")
+archive_path=${archive_path}
+plan=${plan_name}
+fragment=${fragment}
+EOF
 }
 
 dm_write_package_meta() {
-  local archive_path="$1" plan_path="${2:-}" fragment="$3" meta_path content archive_name plan_name
-  archive_path="$(dm_resolve_existing_path "$archive_path")" || return 1
-  dm_is_regular_file "$archive_path" || return 1
-  [[ "$archive_path" == *.tar.gz.enc ]] || return 1
-  [[ "$fragment" == \#sha256=* ]] || return 1
+  local archive_path="$1" plan_path="${2:-}" fragment="$3" meta_path content archive_name plan_name fallback
+  archive_path="$(dm_resolve_existing_path "$archive_path")" || {
+    log_line "dm_write_package_meta: архив не найден/не резолвится: $1"
+    return 1
+  }
+  dm_is_regular_file "$archive_path" || {
+    log_line "dm_write_package_meta: архив не обычный файл: $archive_path"
+    return 1
+  }
+  [[ "$archive_path" == *.tar.gz.enc ]] || {
+    log_line "dm_write_package_meta: ожидался *.tar.gz.enc: $archive_path"
+    return 1
+  }
+  [[ "$fragment" == \#sha256=* ]] || {
+    log_line "dm_write_package_meta: некорректный fragment"
+    return 1
+  }
 
   meta_path="$(dm_meta_path_for_archive "$archive_path")" || return 1
   archive_name="$(basename "$archive_path")"
@@ -98,16 +129,18 @@ dm_write_package_meta() {
     [[ -z "$plan_path" ]] || plan_name="$(basename "$plan_path")"
   fi
 
-  content="$(cat <<EOF
-# docker-migrate package meta v1 — содержит ключи расшифровки; права должны быть 0600
-version=1
-created_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-archive=${archive_name}
-plan=${plan_name}
-fragment=${fragment}
-EOF
-)"
-  dm_write_secret_file "$meta_path" "$content"$'\n' || return 1
+  content="$(dm_package_meta_content "$archive_path" "$plan_name" "$fragment")"$'\n'
+  if ! dm_write_secret_file "$meta_path" "$content"; then
+    # Частый случай: root пишет в /home/user/bundle при квоте пользователя или root_squash.
+    fallback="$(dm_state_dir)/$(basename "$meta_path")"
+    log_line "dm_write_package_meta: запись рядом с архивом не удалась, пробуем $fallback"
+    if ! dm_write_secret_file "$fallback" "$content"; then
+      log_line "dm_write_package_meta: запасной путь тоже недоступен"
+      return 1
+    fi
+    meta_path="$fallback"
+    warn_user "Метаданные записаны в ${meta_path} (рядом с архивом записать не удалось — часто квота на /home). Храните .meta вместе с .enc!"
+  fi
 
   # Указатель на последний пакет — только путь, без секретов.
   dm_write_secret_file "$(dm_last_package_pointer)" "${meta_path}"$'\n' || true
@@ -166,11 +199,20 @@ dm_load_package_meta() {
   fi
 
   archive_dir="$(dirname "$meta")"
-  archive_path="${archive_dir}/${archive_name}"
+  archive_path="$(dm_meta_get "$meta" archive_path || true)"
+  if [[ -n "$archive_path" && -f "$archive_path" ]]; then
+    :
+  else
+    archive_path="${archive_dir}/${archive_name}"
+  fi
   [[ -f "$archive_path" ]] || return 1
   plan_path=""
-  if [[ -n "$plan_name" && -f "${archive_dir}/${plan_name}" ]]; then
-    plan_path="${archive_dir}/${plan_name}"
+  if [[ -n "$plan_name" ]]; then
+    if [[ -f "${archive_dir}/${plan_name}" ]]; then
+      plan_path="${archive_dir}/${plan_name}"
+    elif [[ -f "$(dirname "$archive_path")/${plan_name}" ]]; then
+      plan_path="$(dirname "$archive_path")/${plan_name}"
+    fi
   fi
 
   DM_PKG_META="$meta"

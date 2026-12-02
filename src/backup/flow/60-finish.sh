@@ -3,7 +3,7 @@
 #####################################
 META_PATH="$(dm_write_package_meta "$TRANSFER_PATH" "${PLAN_PATH:-}" "$TRANSFER_FRAGMENT")" || {
   error_user "Не удалось сохранить метаданные пакета (ключи расшифровки)" \
-    "Проверьте права на каталог $(dirname "$TRANSFER_PATH")"
+    "Архив сохранён: ${TRANSFER_PATH}. Проверьте квоту/права на $(dirname "$TRANSFER_PATH") и на ${DOCKER_MIGRATE_STATE_DIR:-$HOME/.docker_migrate}. Запуск от root лучше из /root: cd /root && bash /tmp/docker_migrate_perfect.sh"
   exit 1
 }
 chmod 600 "$TRANSFER_PATH" "${META_PATH}" 2>/dev/null || true

@@ -207,4 +207,6 @@ BUNDLE_ENCRYPTION_KEY=""
 BUNDLE_MAC_KEY=""
 BUNDLE_SECRET=""
 SOURCE_PACKAGE_READY=1
+# Сразу помечаем сохранение .enc: при сбое записи .meta нельзя удалять уже готовый пакет.
+PRESERVE_PACKAGE=1
 stage_end "$(human "$(progress_file_size "$TRANSFER_PATH")")"
