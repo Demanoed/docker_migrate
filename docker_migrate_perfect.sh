@@ -647,7 +647,8 @@ show_help() {
   --restore[=URL]           восстановление через сеть по ссылке
   --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
   --export-package          упаковать .enc+.meta+.plan в .tar.gz.aes с паролем
-                            (пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
+                            (путь: каталог bundle или .enc/.meta;
+                            пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
   --cleanup                 удалить артефакты скрипта и его журналы
   --diagnose                собрать диагностику для issue (секреты маскируются)
   --check=URL               только префлайт, без скачивания и изменений
@@ -3959,9 +3960,23 @@ dm_enc_from_meta_pointer() {
   printf '%s\n' "$enc"
 }
 
+# Сканирует один каталог (и на 1 уровень ниже) на .enc+.meta.
+dm_discover_packages_in_dir() {
+  local dir="$1" enc
+  [[ -d "$dir" ]] || return 1
+  for enc in "$dir"/docker_migrate_*.tar.gz.enc; do
+    [[ -f "$enc" ]] || continue
+    dm_register_package_enc "$enc" 2>/dev/null || true
+  done
+  while IFS= read -r enc || [[ -n "$enc" ]]; do
+    [[ -f "$enc" ]] || continue
+    dm_register_package_enc "$enc" 2>/dev/null || true
+  done < <(find "$dir" -maxdepth 2 -type f -name 'docker_migrate_*.tar.gz.enc' 2>/dev/null || true)
+}
+
 # Печатает абсолютные пути к .enc с существующим .meta.
 dm_discover_packages() {
-  local dir enc pointer resolved
+  local dir enc pointer
   local -A seen=()
 
   _dm_emit_enc() {
@@ -3989,17 +4004,48 @@ dm_discover_packages() {
   # 2) Обход каталогов скрипта (включая /root/docker_migrate_work/bundle).
   while IFS= read -r dir || [[ -n "$dir" ]]; do
     [[ -d "$dir" ]] || continue
-    for enc in "$dir"/docker_migrate_*.tar.gz.enc; do
-      [[ -f "$enc" ]] || continue
-      _dm_emit_enc "$enc"
-    done
     while IFS= read -r enc || [[ -n "$enc" ]]; do
-      [[ -f "$enc" ]] || continue
-      _dm_emit_enc "$enc"
-    done < <(find "$dir" -maxdepth 2 -type f -name 'docker_migrate_*.tar.gz.enc' 2>/dev/null || true)
+      [[ -n "$enc" ]] || continue
+      [[ -z "${seen[$enc]:-}" ]] || continue
+      seen[$enc]=1
+      printf '%s\n' "$enc"
+    done < <(dm_discover_packages_in_dir "$dir")
   done < <(dm_owned_directories)
 
   unset -f _dm_emit_enc
+}
+
+# Принимает путь к .enc/.meta или к каталогу с bundle; печатает путь к .enc (или список).
+# Если каталог с несколькими пакетами — возвращает код 2 и печатает все .enc в stdout.
+dm_resolve_package_input() {
+  local input="$1" enc
+  local -a found=()
+  [[ -n "$input" ]] || return 1
+  if [[ -d "$input" ]]; then
+    while IFS= read -r enc || [[ -n "$enc" ]]; do
+      [[ -n "$enc" ]] || continue
+      found+=("$enc")
+    done < <(dm_discover_packages_in_dir "$input" | awk 'NF && !seen[$0]++')
+    if ((${#found[@]} == 0)); then
+      return 1
+    fi
+    if ((${#found[@]} == 1)); then
+      printf '%s\n' "${found[0]}"
+      return 0
+    fi
+    printf '%s\n' "${found[@]}"
+    return 2
+  fi
+  if [[ -f "$input" ]]; then
+    if [[ "$input" == *.meta ]]; then
+      enc="$(dm_enc_from_meta_pointer "$input")" || return 1
+      dm_register_package_enc "$enc" || return 1
+      return 0
+    fi
+    dm_register_package_enc "$input" || return 1
+    return 0
+  fi
+  return 1
 }
 
 # Выбор из аргументов-пунктов; ввод — с /dev/tty, чтобы не конфликтовать с пайпами.
@@ -4132,9 +4178,9 @@ dm_export_package_to_dir() {
 }
 
 package_export_main() {
-  local input="${1:-}" dest="${2:-}" enc meta plan out
-  local password="" password2="" default_dest="" line
-  local -a pkg_list=() dir_list=()
+  local input="${1:-}" dest="${2:-}" enc meta plan out resolved_rc
+  local password="" password2="" default_dest="" line manual_path=""
+  local -a pkg_list=() dir_list=() resolved_list=()
   show_banner
   printf 'Упаковка файлов пакета (.enc + .meta + .plan) в один архив с паролем.\n'
   printf 'Внимание: архив содержит ключи расшифровки — храните пароль отдельно.\n\n'
@@ -4144,44 +4190,91 @@ package_export_main() {
       [[ -n "$line" ]] || continue
       pkg_list+=("$line")
     done < <(dm_discover_packages)
+
+    printf 'Можно указать каталог с bundle (где лежат .enc/.meta/.plan) или файл .enc/.meta.\n'
     if ((${#pkg_list[@]} > 0)); then
-      printf 'Найденные пакеты:\n'
-      if ! input="$(dm_pick_from_list "Номер пакета [Enter=1]: " "${pkg_list[@]}")"; then
-        error_user "Пакет не выбран"
-        exit 1
-      fi
-    else
-      printf 'Автопоиск не нашёл пакеты. Проверены в том числе:\n'
-      printf '  · /root/docker_migrate_work/bundle\n'
-      printf '  · %s/docker_migrate_work/bundle\n' "${HOME:-~}"
-      printf '  · указатели last_package в ~/.docker_migrate и /root/.docker_migrate\n'
-      meta=""
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -f "${line}/last_package.path" ]] || continue
-        meta="$(cat "${line}/last_package.path" 2>/dev/null || true)"
-        meta="${meta//$'\r'/}"
-        [[ -n "$meta" && -e "$meta" ]] && break
-        meta=""
-      done < <(dm_state_dir_candidates 2>/dev/null || true)
-      if [[ -z "$meta" ]]; then
-        meta="$(cat "$(dm_last_package_pointer)" 2>/dev/null || true)"
-        meta="${meta//$'\r'/}"
-      fi
-      if [[ -n "$meta" && -e "$meta" ]]; then
-        printf 'Последний указатель: %s\n' "$meta"
-        input="$(dm_read_tty "Путь к .enc/.meta [Enter = последний]: ")"
-        input="${input:-$meta}"
+      printf '\nНайденные пакеты:\n'
+      local i
+      for i in "${!pkg_list[@]}"; do
+        printf '  %d) %s\n' "$((i + 1))" "${pkg_list[$i]}"
+      done
+      printf '  0) Указать путь к каталогу bundle или к файлу вручную\n'
+      line="$(dm_read_tty "Номер пакета или 0 [Enter=1]: ")"
+      line="${line:-1}"
+      if [[ "$line" == "0" ]]; then
+        input=""
+      elif [[ "$line" =~ ^[0-9]+$ ]] && ((line >= 1 && line <= ${#pkg_list[@]})); then
+        input="${pkg_list[$((line - 1))]}"
       else
-        printf 'Укажите путь вручную (как в итоге backup), например:\n'
-        printf '  /root/docker_migrate_work/bundle/docker_migrate_....meta\n'
-        input="$(dm_read_tty "Путь к .enc или .meta: ")"
+        # Пользователь сразу ввёл путь вместо номера
+        if [[ -e "$line" || "$line" == /* ]]; then
+          input="$line"
+        else
+          error_user "Неверный выбор: $line"
+          exit 1
+        fi
       fi
     fi
+
+    if [[ -z "$input" ]]; then
+      printf '\nПримеры каталогов:\n'
+      printf '  /root/docker_migrate_work/bundle\n'
+      printf '  /root/docker_migrate_bundle\n'
+      printf '  %s\n' "${DOCKER_MIGRATE_BUNDLE_ROOT:-/path/to/bundle}"
+      dm_print_disk_menu 2>/dev/null || true
+      manual_path="$(dm_read_tty "Путь к каталогу bundle или к .enc/.meta: ")"
+      [[ -n "$manual_path" ]] || {
+        error_user "Путь не указан"
+        exit 1
+      }
+      # Номер диска из меню → каталог bundle на этом диске
+      if [[ "$manual_path" =~ ^[0-9]+$ ]]; then
+        local -a mounts=()
+        local m a f s disk_idx disk_base
+        disk_idx="$manual_path"
+        while IFS=$'\t' read -r m a f s || [[ -n "$m" ]]; do
+          [[ -n "$m" ]] || continue
+          mounts+=("$m")
+        done < <(dm_list_writable_mounts 2>/dev/null || true)
+        if ((disk_idx >= 1 && disk_idx <= ${#mounts[@]})); then
+          disk_base="${mounts[$((disk_idx - 1))]}"
+          manual_path="$(dm_read_tty "Каталог на ${disk_base} [Enter=${disk_base}/docker_migrate_bundle]: ")"
+          manual_path="${manual_path:-${disk_base}/docker_migrate_bundle}"
+        fi
+      fi
+      input="$manual_path"
+    fi
   fi
+
   [[ -n "$input" ]] || {
     error_user "Путь к пакету не указан"
     exit 1
   }
+
+  # Каталог или файл → .enc (rc из process-substitution в bash теряется — пишем во временный файл).
+  local resolve_out
+  resolve_out="$(mktemp "${TMPDIR:-/tmp}/dm_resolve_pkg.XXXXXX")" || exit 1
+  set +e
+  dm_resolve_package_input "$input" >"$resolve_out"
+  resolved_rc=$?
+  set -e
+  mapfile -t resolved_list <"$resolve_out"
+  rm -f "$resolve_out"
+  if ((resolved_rc == 1)) || ((${#resolved_list[@]} == 0)); then
+    error_user "В «${input}» нет пакета docker_migrate (нужны .enc и рядом .meta)" \
+      "Укажите каталог bundle или файл .meta/.enc"
+    exit 1
+  fi
+  if ((${#resolved_list[@]} > 1)); then
+    printf '\nВ каталоге несколько пакетов:\n'
+    if ! input="$(dm_pick_from_list "Номер пакета [Enter=1]: " "${resolved_list[@]}")"; then
+      error_user "Пакет не выбран"
+      exit 1
+    fi
+  else
+    input="${resolved_list[0]}"
+  fi
+
   if ! dm_load_package_meta "$input"; then
     error_user "Не удалось загрузить пакет" "Нужны .enc и рядом одноимённый .meta"
     exit 1

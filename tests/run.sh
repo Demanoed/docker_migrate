@@ -1552,7 +1552,7 @@ test_disk_mount_listing_and_storage_defaults() {
 }
 
 test_package_export_and_cleanup_logs() {
-  local tmp bundle logs state archive meta plan out fragment targets pass_file listing discovered
+  local tmp bundle logs state archive meta plan out fragment targets pass_file listing discovered resolved
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   bundle="${tmp}/bundle"
@@ -1603,6 +1603,10 @@ test_package_export_and_cleanup_logs() {
       dm_discover_packages
   )"
   grep -Fq "$archive" <<<"$discovered" || grep -Fq "$(basename "$archive")" <<<"$discovered"
+
+  # Путь к каталогу bundle (не только к файлу).
+  resolved="$(dm_resolve_package_input "$bundle")"
+  [[ "$resolved" == "$archive" || "$(basename "$resolved")" == "$(basename "$archive")" ]]
 }
 
 run_test "docker image save failure status is preserved" test_progress_propagates_failure

@@ -176,7 +176,8 @@ show_help() {
   --restore[=URL]           восстановление через сеть по ссылке
   --restore-offline[=PATH]  офлайн-восстановление из .enc (+ соседний .meta)
   --export-package          упаковать .enc+.meta+.plan в .tar.gz.aes с паролем
-                            (пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
+                            (путь: каталог bundle или .enc/.meta;
+                            пароль: запрос или DOCKER_MIGRATE_EXPORT_PASSWORD)
   --cleanup                 удалить артефакты скрипта и его журналы
   --diagnose                собрать диагностику для issue (секреты маскируются)
   --check=URL               только префлайт, без скачивания и изменений
